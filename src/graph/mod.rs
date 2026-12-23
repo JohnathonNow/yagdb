@@ -1,4 +1,5 @@
 pub mod element;
+mod join;
 pub mod result_set;
 pub mod storage;
 pub mod types;
@@ -1806,36 +1807,28 @@ impl Graph {
                                 let mut skipped = 0;
                                 let skip = skip_opt.unwrap_or(0);
 
-                                // ⚡ BOLT: Clone structure entirely to preserve capacity sizes then drain unmatching bounds
-                                // This avoids dynamically pushing memory inside the hot evaluation filter loop.
-                                let mut filtered = new_result_set.clone();
-                                filtered.clear();
-
-                                for i in 0..new_result_set.rows {
+                                let mut kept = 0;
+                                new_result_set.retain_rows(|rows, i| {
+                                    if limit_opt.is_some_and(|limit| kept >= limit) {
+                                        return false;
+                                    }
                                     if self.evaluate_condition(
                                         cond,
-                                        &new_result_set,
+                                        rows,
                                         i,
                                         txid,
                                         params,
                                     ) {
                                         if skipped < skip {
                                             skipped += 1;
-                                            continue;
+                                            return false;
                                         }
-                                        filtered.push_row_from(
-                                            &new_result_set,
-                                            i,
-                                            std::iter::empty::<(&str, GraphElement)>(),
-                                        );
-                                        if let Some(limit) = limit_opt {
-                                            if filtered.rows >= *limit {
-                                                break;
-                                            }
-                                        }
+                                        kept += 1;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                }
-                                new_result_set = filtered;
+                                });
                             } else {
                                 if let Some(skip) = skip_opt {
                                     new_result_set.skip(*skip);
@@ -3699,6 +3692,13 @@ impl Graph {
                     }
                 }
             }
+            PlanNode::NodePropertyHashJoin {
+                source,
+                variable,
+                join_keys,
+            } => self.execute_node_property_hash_join(
+                source, variable, join_keys, in_res, out, profile, depth, limit, txid, params,
+            ),
             PlanNode::ShortestPath {
                 source,
                 source_node_pattern,
@@ -4208,6 +4208,7 @@ impl Graph {
                     value,
                     ..
                 } => format!("NodeIndexLookup({}.{}='{:?}')", label, property, value),
+                PlanNode::NodePropertyHashJoin { .. } => "NodePropertyHashJoin".to_string(),
                 PlanNode::ShortestPath { .. } => "ShortestPath".to_string(),
                 PlanNode::PathExpand { .. } => "PathExpand".to_string(),
                 PlanNode::Intersect { .. } => "Intersect".to_string(),

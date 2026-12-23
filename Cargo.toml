@@ -36,7 +36,7 @@ lru = "0.19.0"
 [features]
 cluster = ["dep:openraft", "dep:async-trait", "dep:reqwest", "dep:clap", "dep:env_logger", "dep:openraft-memstore"]
 dhat-heap = []
-export-import = []
+export-import = ["dep:flate2", "dep:memmap2", "dep:tar", "dep:tempfile", "dep:zstd"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tower = { version = "0.4", features = ["util"] }
@@ -49,6 +49,11 @@ jsonwebtoken = "9.3.0"
 serde = { version = "1.0", features = ["derive"] }
 base64 = { version = "0.23.1", features = ["default"] }
 ring = "0.17.14"
+flate2 = { version = "1.1", optional = true }
+memmap2 = { version = "0.9", optional = true }
+tar = { version = "0.4", optional = true }
+tempfile = { version = "3", optional = true }
+zstd = { version = "0.13", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = "0.5.1"
@@ -60,6 +65,10 @@ required-features = ["export-import"]
 
 [[bin]]
 name = "import_json"
+required-features = ["export-import"]
+
+[[bin]]
+name = "import_neo4j"
 required-features = ["export-import"]
 
 [[bin]]

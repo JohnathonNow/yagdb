@@ -1,6 +1,8 @@
 pub mod edge;
 pub mod export;
 pub mod graph;
+#[cfg(all(feature = "export-import", not(target_arch = "wasm32")))]
+pub mod neo4j;
 pub mod node;
 pub mod parser;
 pub mod planner;

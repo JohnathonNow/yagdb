@@ -20,6 +20,8 @@ jobs:
       run: cargo check
     - name: Run tests
       run: cargo test
+    - name: Run import and export tests
+      run: cargo test --features export-import
     - name: Check with cluster
       run: cargo check --features cluster
     - name: Run tests with cluster

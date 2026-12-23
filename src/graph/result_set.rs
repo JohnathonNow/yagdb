@@ -159,6 +159,22 @@ impl ResultSet {
 }
 
 impl ResultSet {
+    /// Compact matching rows in place, preserving their order and column alignment.
+    pub fn retain_rows(&mut self, mut keep: impl FnMut(&Self, usize) -> bool) {
+        let mut retained = 0;
+        for row in 0..self.rows {
+            if keep(self, row) {
+                if row != retained {
+                    for column in self.columns.values_mut() {
+                        column.swap(retained, row);
+                    }
+                }
+                retained += 1;
+            }
+        }
+        self.truncate(retained);
+    }
+
     pub fn clear(&mut self) {
         self.rows = 0;
         for col in self.columns.values_mut() {

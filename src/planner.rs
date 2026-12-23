@@ -18,6 +18,12 @@ pub enum PlanNode {
         value: crate::property::PropertyValue,
         pattern: NodePattern,
     },
+    /// Join a node lookup to incoming rows using property equalities from WHERE.
+    NodePropertyHashJoin {
+        source: Box<PlanNode>,
+        variable: String,
+        join_keys: Vec<(String, Expression)>,
+    },
     PathExpand {
         source: Box<PlanNode>,
         source_node_pattern: NodePattern,
@@ -271,6 +277,38 @@ pub struct QueryPlan {
 }
 
 impl QueryPlanner {
+    fn extract_property_join_keys(
+        condition: &Condition,
+        variable: &str,
+        join_keys: &mut Vec<(String, Expression)>,
+    ) {
+        match condition {
+            Condition::And(left, right) => {
+                Self::extract_property_join_keys(left, variable, join_keys);
+                Self::extract_property_join_keys(right, variable, join_keys);
+            }
+            Condition::Compare {
+                left: Expression::Property(left_var, left_prop),
+                op: CompareOp::Eq,
+                right: Expression::Property(right_var, right_prop),
+            } if left_var != right_var => {
+                if left_var == variable {
+                    join_keys.push((
+                        left_prop.clone(),
+                        Expression::Property(right_var.clone(), right_prop.clone()),
+                    ));
+                } else if right_var == variable {
+                    join_keys.push((
+                        right_prop.clone(),
+                        Expression::Property(left_var.clone(), left_prop.clone()),
+                    ));
+                }
+            }
+            // OR and NOT do not imply an equality for every matching row.
+            _ => {}
+        }
+    }
+
     fn extract_props_from_condition(
         condition: &Condition,
         extracted_props: &mut HashMap<String, HashMap<String, PropertyValue>>,
@@ -360,7 +398,23 @@ impl QueryPlanner {
                     if let Some(cond) = &condition {
                         Self::extract_props_from_condition(cond, &mut extracted_props);
                     }
-                    let plan = Self::plan_match_paths(&paths, labels, indices, &extracted_props);
+                    let mut plan =
+                        Self::plan_match_paths(&paths, labels, indices, &extracted_props);
+                    if paths.len() == 1 && paths[0].edges.is_empty() {
+                        if let (Some(variable), Some(condition)) =
+                            (&paths[0].start.variable, &condition)
+                        {
+                            let mut join_keys = Vec::new();
+                            Self::extract_property_join_keys(condition, variable, &mut join_keys);
+                            if !join_keys.is_empty() {
+                                plan = plan.map(|source| PlanNode::NodePropertyHashJoin {
+                                    source: Box::new(source),
+                                    variable: variable.clone(),
+                                    join_keys,
+                                });
+                            }
+                        }
+                    }
                     ExecutionStep::Match(
                         is_optional,
                         plan.map(Box::new),
