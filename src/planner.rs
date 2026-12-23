@@ -463,6 +463,29 @@ impl QueryPlanner {
             };
             steps.push(step);
         }
+        // A plain projection preserves rows. Its limit can stop the preceding
+        // MATCH early, but sorting, DISTINCT and aggregates need the full input.
+        if let Some((ExecutionStep::Return(false, items, None, skip, Some(limit)), preceding)) =
+            steps.split_last_mut()
+        {
+            if items.iter().all(|item| {
+                matches!(
+                    item,
+                    ProjectionItem::Star
+                        | ProjectionItem::Variable(_)
+                        | ProjectionItem::AliasedVariable(_, _)
+                        | ProjectionItem::Property(_, _)
+                        | ProjectionItem::AliasedProperty(_, _, _)
+                )
+            }) {
+                if let Some(ExecutionStep::Match(_, _, _, None, _, match_limit)) =
+                    preceding.last_mut()
+                {
+                    let needed = skip.unwrap_or(0).saturating_add(*limit);
+                    *match_limit = Some(match_limit.map_or(needed, |limit| limit.min(needed)));
+                }
+            }
+        }
         QueryPlan {
             explain: query.explain,
             profile: query.profile,

@@ -1,4 +1,5 @@
 pub mod element;
+mod expand;
 mod join;
 pub mod result_set;
 pub mod storage;
@@ -1783,7 +1784,7 @@ impl Graph {
                         let mut new_result_set = ResultSet::new();
                         let limit_for_plan = if condition_opt.is_none() {
                             if let (Some(l), Some(s)) = (limit_opt, skip_opt) {
-                                Some(l + s)
+                                Some(l.saturating_add(*s))
                             } else {
                                 *limit_opt
                             }
@@ -1812,13 +1813,7 @@ impl Graph {
                                     if limit_opt.is_some_and(|limit| kept >= limit) {
                                         return false;
                                     }
-                                    if self.evaluate_condition(
-                                        cond,
-                                        rows,
-                                        i,
-                                        txid,
-                                        params,
-                                    ) {
+                                    if self.evaluate_condition(cond, rows, i, txid, params) {
                                         if skipped < skip {
                                             skipped += 1;
                                             return false;
@@ -3570,6 +3565,10 @@ impl Graph {
             return;
         }
 
+        if in_res.is_empty() || limit.is_some_and(|limit| out.rows >= limit) {
+            return;
+        }
+
         let initial_rows = out.rows;
 
         match plan {
@@ -3862,6 +3861,26 @@ impl Graph {
                 rel_pattern,
                 target_node_pattern,
             } => {
+                if self.execute_bound_target_expand(
+                    source,
+                    source_node_pattern,
+                    rel_pattern,
+                    target_node_pattern,
+                    in_res,
+                    out,
+                    limit,
+                    txid,
+                ) {
+                    if let Some(prof) = profile {
+                        prof.push_str(&format!(
+                            "{}PathExpand ({} rows, bound target)\n",
+                            "  ".repeat(depth),
+                            out.rows - initial_rows
+                        ));
+                    }
+                    return;
+                }
+
                 let mut source_res = ResultSet::new();
                 self.execute_plan(
                     source,
