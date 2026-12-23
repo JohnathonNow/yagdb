@@ -111,6 +111,42 @@ curl -X POST -H "Content-Type: text/plain" -d "CREATE INDEX ON :User(name)" http
 curl -X POST -H "Content-Type: text/plain" -d "PROFILE MATCH (a:User {name: 'Alice'}) RETURN a" http://127.0.0.1:3000/query
 ```
 
+## Importing Neo4j Dumps
+
+Import an offline `.dump` archive directly, without Java, APOC, or a running Neo4j server:
+
+```bash
+mkdir -p imported
+cargo run --release --features export-import --bin import_neo4j -- \
+  data/neo4j.dump imported/graph.bin imported/wal.bin
+```
+
+Start `yagdb` from the `imported` directory to use these database files. The importer requires new snapshot and WAL paths and refuses to overwrite existing files. It validates all imported entities before publishing the snapshot and empty WAL. Keep the server stopped while installing imported database files.
+
+The import streams decompression, extracts only graph record stores to temporary files, and writes nodes and relationships directly without parsing Cypher or writing a WAL entry per entity. The CLI keeps compact ID mappings and adjacency lists in memory, processes properties one entity at a time, and streams a buffered snapshot. Use a release build for large dumps. Allow memory for the mappings and adjacency lists, plus temporary disk space for the uncompressed record stores. Set `TMPDIR` to choose the temporary directory. Loading the resulting snapshot into YAGDB still requires enough memory for the graph.
+
+To inspect the store format and live entity counts without building the graph:
+
+```bash
+cargo run --release --features export-import --bin import_neo4j -- --info data/neo4j.dump
+```
+
+Supported archives are Neo4j gzip and Zstandard dumps, including the `DGV1` and `DZV1` wrappers. Supported stores are Neo4j 4.x standard (`SF4.0.0`, `SF4.3.0`) and aligned (`AF4.1.a`, `AF4.3.0`) formats, and Neo4j 5.x standard/aligned record format version 1.1. Block, high-limit, unknown versions, split archives, and `.backup` files are unsupported.
+
+Original node and relationship IDs are preserved as entity IDs; sparse record IDs are compacted internally. Labels, relationship direction, self-loops, and properties are imported. Booleans, strings, numbers, dates, and datetimes use YAGDB's native types; datetimes are normalized to UTC. Integers outside the exact `f64` integer range are kept as decimal strings. Arrays and points are kept as JSON strings; local datetimes, times, durations, and non-finite scalar numbers are also preserved as strings. The import summary reports how many properties needed string conversion. Individual dynamic values are limited to 64 MiB, and arrays to one million elements. Neo4j indexes, constraints, schema, transaction history, and authentication settings are not imported; recreate any required YAGDB indexes afterward.
+
+The library API is available with the same feature. Use `write_snapshot(writer)` for streaming output, or `into_graph()` to build an in-memory graph:
+
+```rust
+use yagdb::neo4j::Neo4jDump;
+
+fn main() -> std::io::Result<()> {
+    let (graph, stats) = Neo4jDump::open("data/neo4j.dump")?.into_graph()?;
+    println!("Imported {} nodes and {} relationships", stats.nodes, stats.relationships);
+    Ok(())
+}
+```
+
 ## Library Usage
 
 You can also use `yagdb` as an embedded library in your own Rust applications.
