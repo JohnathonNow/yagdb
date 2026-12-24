@@ -1,5 +1,5 @@
 use super::{Graph, WalEntry};
-use crate::parser::parse_query;
+use crate::parser::{parse_query, RelDirection};
 use crate::planner::{QueryPlan, QueryPlanner};
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
@@ -299,6 +299,41 @@ impl Graph {
         edges
     }
 
+    /// Borrow the cached lists for the requested directions. Self-loops belong
+    /// to both lists, but represent just one candidate in an undirected hop.
+    pub(super) fn relationship_edges(
+        &self,
+        node: usize,
+        direction: RelDirection,
+        label: Option<usize>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let outgoing =
+            (direction != RelDirection::Incoming).then(|| self.adjacency(node, false, label));
+        let incoming =
+            (direction != RelDirection::Outgoing).then(|| self.adjacency(node, true, label));
+        let mut position = 0;
+        let mut incoming_position = 0;
+        std::iter::from_fn(move || {
+            if let Some(id) = outgoing.as_ref().and_then(|ids| ids.get(position)) {
+                position += 1;
+                return Some(*id);
+            }
+            while let Some(id) = incoming.as_ref().and_then(|ids| ids.get(incoming_position)) {
+                incoming_position += 1;
+                if outgoing.is_some()
+                    && self
+                        .edges
+                        .with_item(*id, |edge| edge.start == node)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                return Some(*id);
+            }
+            None
+        })
+    }
+
     pub(super) fn cached_plan(&self, text: &str) -> Result<Arc<QueryPlan>, String> {
         let version = self.runtime.schema.load(Ordering::Acquire);
         if let Some(plan) = self.runtime.plans.lock().get(text).cloned() {
@@ -321,6 +356,7 @@ impl Graph {
         };
         let mut plan = QueryPlanner::plan_query(query, &self.labels.read(), &self.indices.read());
         self.optimize_plan(&mut plan);
+        super::union::validate(&plan, &Default::default())?;
         let plan = Arc::new(plan);
         self.metrics
             .plan_compilations

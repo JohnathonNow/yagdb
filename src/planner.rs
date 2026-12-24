@@ -107,6 +107,7 @@ impl QueryPlanner {
         let mut plan = Self::plan_node_lookup(&start_pattern, labels, indices, extracted_props);
 
         let mut prev_node_pattern = start_pattern.clone();
+        let mut relationships = Vec::new();
         // Chain PathExpand for each edge
         for (idx, (rel, target_node)) in path.edges.iter().enumerate() {
             let mut target_pattern = target_node.clone();
@@ -118,6 +119,7 @@ impl QueryPlanner {
             if rel_pattern.variable.is_none() {
                 rel_pattern.variable = Some(format!("_anon_rel_{}", idx));
             }
+            relationships.push(rel_pattern.variable.clone().unwrap());
 
             if path.shortest_path {
                 plan = PlanNode::ShortestPath {
@@ -135,6 +137,14 @@ impl QueryPlanner {
                 };
             }
             prev_node_pattern = target_pattern;
+            if relationships.len() > 1 || rel.length.is_some() {
+                plan = PlanNode::Filter {
+                    source: Box::new(plan),
+                    condition: Box::new(PlannedCondition::RelationshipsUnique(
+                        relationships.clone(),
+                    )),
+                };
+            }
         }
 
         plan
@@ -188,6 +198,19 @@ impl QueryPlanner {
                 };
             }
             planned_vars.extend(right_vars);
+        }
+        if paths.len() > 1 {
+            let variables = paths
+                .iter()
+                .flat_map(|path| path.edges.iter())
+                .filter_map(|(rel, _)| rel.variable.clone())
+                .collect::<Vec<_>>();
+            if variables.len() > 1 {
+                plan = PlanNode::Filter {
+                    source: Box::new(plan),
+                    condition: Box::new(PlannedCondition::RelationshipsUnique(variables)),
+                };
+            }
         }
         Some(plan)
     }
@@ -244,6 +267,17 @@ impl QueryPlanner {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlannedCondition {
+    None {
+        variable: String,
+        list: Expression,
+        predicate: Box<PlannedCondition>,
+    },
+    RelationshipsUnique(Vec<String>),
+    Boolean(Expression),
+    HasLabel {
+        variable: String,
+        label: String,
+    },
     And(Box<PlannedCondition>, Box<PlannedCondition>),
     Or(Box<PlannedCondition>, Box<PlannedCondition>),
     Not(Box<PlannedCondition>),
@@ -307,6 +341,7 @@ pub struct QueryPlan {
     pub explain: bool,
     pub profile: bool,
     pub steps: Vec<ExecutionStep>,
+    pub unions: Vec<(bool, QueryPlan)>,
 }
 
 impl QueryPlanner {
@@ -397,6 +432,19 @@ impl QueryPlanner {
         indices: &HashMap<usize, HashMap<String, crate::graph::IndexMap>>,
     ) -> PlannedCondition {
         match condition {
+            Condition::Boolean(Expression::None {
+                variable,
+                list,
+                predicate,
+            }) => PlannedCondition::None {
+                variable,
+                list: *list,
+                predicate: Box::new(Self::plan_condition(*predicate, labels, indices)),
+            },
+            Condition::Boolean(expr) => PlannedCondition::Boolean(expr),
+            Condition::HasLabel { variable, label } => {
+                PlannedCondition::HasLabel { variable, label }
+            }
             Condition::And(left, right) => PlannedCondition::And(
                 Box::new(Self::plan_condition(*left, labels, indices)),
                 Box::new(Self::plan_condition(*right, labels, indices)),
@@ -523,6 +571,11 @@ impl QueryPlanner {
             explain: query.explain,
             profile: query.profile,
             steps,
+            unions: query
+                .unions
+                .into_iter()
+                .map(|(all, branch)| (all, Self::plan_query(branch, labels, indices)))
+                .collect(),
         }
     }
 }

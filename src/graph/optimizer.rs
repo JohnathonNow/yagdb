@@ -25,7 +25,7 @@ pub(super) fn expression_variables(expression: &Expression) -> HashSet<String> {
 
 fn pure(expression: &Expression) -> bool {
     match expression {
-        Expression::Function(..) => false,
+        Expression::Function(..) | Expression::None { .. } => false,
         Expression::Math(left, _, right) => pure(left) && pure(right),
         Expression::List(items) => items.iter().all(pure),
         Expression::Map(items) => items.values().all(pure),
@@ -35,6 +35,11 @@ fn pure(expression: &Expression) -> bool {
 
 fn condition_variables(condition: &PlannedCondition) -> Option<HashSet<String>> {
     match condition {
+        PlannedCondition::Boolean(expr) if pure(expr) => Some(expression_variables(expr)),
+        PlannedCondition::HasLabel { variable, .. } => Some(HashSet::from([variable.clone()])),
+        PlannedCondition::RelationshipsUnique(variables) => {
+            Some(variables.iter().cloned().collect())
+        }
         PlannedCondition::And(left, right) | PlannedCondition::Or(left, right) => Some(
             condition_variables(left)?
                 .union(&condition_variables(right)?)
@@ -122,6 +127,7 @@ impl Graph {
         bound: &mut HashSet<String>,
         anonymous: &mut usize,
     ) {
+        let branch_scope = bound.clone();
         for step in plan.steps.iter_mut() {
             match step {
                 ExecutionStep::Match(optional, planned, paths, condition, ..) => {
@@ -150,6 +156,16 @@ impl Graph {
                     let mut predicates = Vec::new();
                     if let Some(condition) = condition.take() {
                         conjuncts(*condition, &mut predicates);
+                    }
+                    if paths.len() > 1 {
+                        let relationships = paths
+                            .iter()
+                            .flat_map(|path| path.edges.iter())
+                            .filter_map(|(rel, _)| rel.variable.clone())
+                            .collect::<Vec<_>>();
+                        if relationships.len() > 1 {
+                            predicates.push(PlannedCondition::RelationshipsUnique(relationships));
+                        }
                     }
                     let mut remaining: Vec<_> = (0..paths.len()).collect();
                     let outer = bound.clone();
@@ -339,6 +355,9 @@ impl Graph {
                 _ => {}
             }
         }
+        for (_, branch) in &mut plan.unions {
+            self.optimize_steps(branch, &mut branch_scope.clone(), anonymous);
+        }
         if let Some((ExecutionStep::Return(false, items, None, skip, Some(limit)), prior)) =
             plan.steps.split_last_mut()
         {
@@ -354,13 +373,22 @@ impl Graph {
         }
     }
 
-    fn optimize_condition(
+    pub(super) fn optimize_condition(
         &self,
         condition: &mut PlannedCondition,
         scope: &HashSet<String>,
         anonymous: &mut usize,
     ) {
         match condition {
+            PlannedCondition::None {
+                variable,
+                predicate,
+                ..
+            } => {
+                let mut inner = scope.clone();
+                inner.insert(variable.clone());
+                self.optimize_condition(predicate, &inner, anonymous);
+            }
             PlannedCondition::And(a, b) | PlannedCondition::Or(a, b) => {
                 self.optimize_condition(a, scope, anonymous);
                 self.optimize_condition(b, scope, anonymous);
@@ -431,13 +459,23 @@ impl Graph {
                 .chain(path.edges.iter().map(|(_, node)| node))
                 .collect();
             let mut plan = self.optimized_lookup(nodes.last().unwrap(), predicates, bound);
+            let mut relationships = Vec::new();
             for i in (0..path.edges.len()).rev() {
+                relationships.push(path.edges[i].0.variable.clone().unwrap());
                 plan = PlanNode::ReverseExpand {
                     source: Box::new(plan),
                     source_node_pattern: nodes[i + 1].clone(),
                     rel_pattern: path.edges[i].0.clone(),
                     target_node_pattern: nodes[i].clone(),
                 };
+                if relationships.len() > 1 || path.edges[i].0.length.is_some() {
+                    plan = PlanNode::Filter {
+                        source: Box::new(plan),
+                        condition: Box::new(PlannedCondition::RelationshipsUnique(
+                            relationships.clone(),
+                        )),
+                    };
+                }
             }
             plan
         } else {
@@ -603,15 +641,7 @@ fn projection_scope(items: &[ProjectionItem], input: &HashSet<String>) -> HashSe
         .iter()
         .flat_map(|item| match item {
             ProjectionItem::Star => input.iter().cloned().collect::<Vec<_>>(),
-            ProjectionItem::Variable(variable) => vec![variable.clone()],
-            ProjectionItem::AliasedVariable(_, alias)
-            | ProjectionItem::AliasedProperty(_, _, alias) => vec![alias.clone()],
-            ProjectionItem::Property(variable, property) => {
-                vec![format!("{}.{}", variable, property)]
-            }
-            ProjectionItem::Aggregate { alias, .. }
-            | ProjectionItem::Function { alias, .. }
-            | ProjectionItem::Expression { alias, .. } => alias.iter().cloned().collect(),
+            item => vec![super::reduce::output_key(item)],
         })
         .collect()
 }
@@ -621,9 +651,9 @@ fn replace_lookup(plan: &mut PlanNode, replace: &mut dyn FnMut(&NodePattern) -> 
         PlanNode::FullNodeScan { pattern }
         | PlanNode::NodeLabelLookup { pattern, .. }
         | PlanNode::NodeIndexLookup { pattern, .. } => *plan = replace(pattern),
-        PlanNode::PathExpand { source, .. } | PlanNode::ShortestPath { source, .. } => {
-            replace_lookup(source, replace)
-        }
+        PlanNode::PathExpand { source, .. }
+        | PlanNode::ShortestPath { source, .. }
+        | PlanNode::Filter { source, .. } => replace_lookup(source, replace),
         _ => {}
     }
 }
@@ -666,6 +696,13 @@ fn plan_variables(plan: &PlanNode) -> HashSet<String> {
 fn push_filter(plan: PlanNode, condition: PlannedCondition, outer: &HashSet<String>) -> PlanNode {
     let deps = condition_variables(&condition).unwrap_or_default();
     match plan {
+        PlanNode::Filter {
+            source,
+            condition: prior,
+        } => PlanNode::Filter {
+            source: Box::new(push_filter(*source, condition, outer)),
+            condition: prior,
+        },
         PlanNode::PathExpand {
             source,
             source_node_pattern,

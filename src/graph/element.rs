@@ -21,6 +21,48 @@ pub enum GraphElement {
 
 impl Eq for GraphElement {}
 
+impl GraphElement {
+    pub(super) fn unique_relationships(&self) -> bool {
+        match self {
+            Self::Edge(_) => true,
+            Self::EdgeArray(ids) => ids
+                .iter()
+                .enumerate()
+                .all(|(index, id)| !ids[..index].contains(id)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn relationships_disjoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Edge(a), Self::Edge(b)) => a != b,
+            (Self::Edge(a), Self::EdgeArray(b)) | (Self::EdgeArray(b), Self::Edge(a)) => {
+                !b.contains(a)
+            }
+            (Self::EdgeArray(a), Self::EdgeArray(b)) => a.iter().all(|id| !b.contains(id)),
+            _ => false,
+        }
+    }
+
+    /// Entity equality uses IDs, regardless of labels or property contents.
+    pub(super) fn compare_identity(&self, other: &Self, op: &CompareOp) -> Option<bool> {
+        if !matches!(op, CompareOp::Eq | CompareOp::Neq)
+            || !matches!(self, Self::Node(_) | Self::Edge(_))
+                && !matches!(other, Self::Node(_) | Self::Edge(_))
+        {
+            return None;
+        }
+        if matches!(self, Self::Null) || matches!(other, Self::Null) {
+            return Some(false);
+        }
+        Some(if *op == CompareOp::Eq {
+            self == other
+        } else {
+            self != other
+        })
+    }
+}
+
 impl std::hash::Hash for GraphElement {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {

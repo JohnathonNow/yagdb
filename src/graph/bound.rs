@@ -103,6 +103,14 @@ impl BoundExpr {
 }
 
 pub(super) enum BoundCondition {
+    None {
+        variable: String,
+        list: BoundExpr,
+        predicate: Box<Self>,
+    },
+    RelationshipsUnique(Vec<BoundExpr>),
+    Boolean(BoundExpr),
+    HasLabel(BoundExpr, Option<usize>),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
@@ -113,17 +121,43 @@ pub(super) enum BoundCondition {
 }
 
 impl BoundCondition {
-    pub(super) fn new(condition: &PlannedCondition, row: &ResultSet) -> Self {
+    pub(super) fn new(condition: &PlannedCondition, row: &ResultSet, graph: &Graph) -> Self {
         match condition {
+            PlannedCondition::None {
+                variable,
+                list,
+                predicate,
+            } => {
+                let mut scope = row.clone();
+                scope
+                    .columns
+                    .insert(variable.clone(), vec![GraphElement::Null]);
+                Self::None {
+                    variable: variable.clone(),
+                    list: BoundExpr::new(list.clone(), row),
+                    predicate: Box::new(Self::new(predicate, &scope, graph)),
+                }
+            }
+            PlannedCondition::RelationshipsUnique(variables) => Self::RelationshipsUnique(
+                variables
+                    .iter()
+                    .map(|variable| BoundExpr::new(Expression::Variable(variable.clone()), row))
+                    .collect(),
+            ),
+            PlannedCondition::Boolean(expr) => Self::Boolean(BoundExpr::new(expr.clone(), row)),
+            PlannedCondition::HasLabel { variable, label } => Self::HasLabel(
+                BoundExpr::new(Expression::Variable(variable.clone()), row),
+                graph.labels.read().get(label).copied(),
+            ),
             PlannedCondition::And(left, right) => Self::And(
-                Box::new(Self::new(left, row)),
-                Box::new(Self::new(right, row)),
+                Box::new(Self::new(left, row, graph)),
+                Box::new(Self::new(right, row, graph)),
             ),
             PlannedCondition::Or(left, right) => Self::Or(
-                Box::new(Self::new(left, row)),
-                Box::new(Self::new(right, row)),
+                Box::new(Self::new(left, row, graph)),
+                Box::new(Self::new(right, row, graph)),
             ),
-            PlannedCondition::Not(inner) => Self::Not(Box::new(Self::new(inner, row))),
+            PlannedCondition::Not(inner) => Self::Not(Box::new(Self::new(inner, row, graph))),
             PlannedCondition::Compare {
                 left,
                 op: CompareOp::In,
@@ -156,27 +190,130 @@ impl BoundCondition {
         txid: u64,
         params: &HashMap<String, GraphElement>,
     ) -> bool {
+        self.value(graph, row, txid, params) == Some(true)
+    }
+
+    pub(super) fn value(
+        &self,
+        graph: &Graph,
+        row: &ResultSet,
+        txid: u64,
+        params: &HashMap<String, GraphElement>,
+    ) -> Option<bool> {
         match self {
-            Self::And(a, b) => {
-                a.matches(graph, row, txid, params) && b.matches(graph, row, txid, params)
+            Self::None {
+                variable,
+                list,
+                predicate,
+            } => {
+                let values = match list.element(graph, row, params) {
+                    GraphElement::List(values) => values,
+                    _ => return None,
+                };
+                let mut scope = row.clone();
+                let mut unknown = false;
+                scope
+                    .columns
+                    .insert(variable.clone(), vec![GraphElement::Null]);
+                for value in values {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if graph
+                        .cancel_flag
+                        .read()
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    scope.columns.get_mut(variable).unwrap()[0] = value;
+                    match predicate.value(graph, &scope, txid, params) {
+                        Some(true) => return Some(false),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(true)
+                }
             }
-            Self::Or(a, b) => {
-                a.matches(graph, row, txid, params) || b.matches(graph, row, txid, params)
+            Self::RelationshipsUnique(expressions) => {
+                for (index, expression) in expressions.iter().enumerate() {
+                    let value = expression.binding(row)?;
+                    if !value.unique_relationships() {
+                        return Some(false);
+                    }
+                    for prior in &expressions[..index] {
+                        if !value.relationships_disjoint(prior.binding(row)?) {
+                            return Some(false);
+                        }
+                    }
+                }
+                Some(true)
             }
-            Self::Not(inner) => !inner.matches(graph, row, txid, params),
-            Self::Compare(a, op, b) => a
-                .scalar(graph, row, params)
-                .compare(&b.scalar(graph, row, params), op),
+            Self::Boolean(expr) => match expr.scalar(graph, row, params) {
+                EvalValue::Boolean(value) => Some(value),
+                _ => None,
+            },
+            Self::HasLabel(expr, label) => match expr.binding(row) {
+                Some(GraphElement::Node(id)) => Some(label.is_some_and(|label| {
+                    graph
+                        .nodes
+                        .with_item(*id, |node| node.labels.contains(&label))
+                        .unwrap_or(false)
+                })),
+                _ => None,
+            },
+            Self::And(a, b) => match a.value(graph, row, txid, params) {
+                Some(false) => Some(false),
+                Some(true) => b.value(graph, row, txid, params),
+                None => b.value(graph, row, txid, params).filter(|value| !value),
+            },
+            Self::Or(a, b) => match a.value(graph, row, txid, params) {
+                Some(true) => Some(true),
+                Some(false) => b.value(graph, row, txid, params),
+                None => b.value(graph, row, txid, params).filter(|value| *value),
+            },
+            Self::Not(inner) => inner.value(graph, row, txid, params).map(|value| !value),
+            Self::Compare(a, op, b) => {
+                if matches!(a.expression, Expression::Variable(_))
+                    && matches!(b.expression, Expression::Variable(_))
+                {
+                    if let (Some(a), Some(b)) = (a.binding(row), b.binding(row)) {
+                        if let Some(result) = a.compare_identity(b, op) {
+                            return Some(result);
+                        }
+                    }
+                }
+                let a = a.scalar(graph, row, params);
+                let b = b.scalar(graph, row, params);
+                if matches!(a, EvalValue::Null) || matches!(b, EvalValue::Null) {
+                    None
+                } else {
+                    Some(a.compare(&b, op))
+                }
+            }
             Self::In(value, items) => {
                 let value = value.scalar(graph, row, params);
-                items
-                    .iter()
-                    .any(|item| value.compare(&item.scalar(graph, row, params), &CompareOp::Eq))
+                let mut unknown = false;
+                for item in items {
+                    let item = item.scalar(graph, row, params);
+                    if matches!(value, EvalValue::Null) || matches!(item, EvalValue::Null) {
+                        unknown = true;
+                    } else if value.compare(&item, &CompareOp::Eq) {
+                        return Some(true);
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
             }
             Self::Null(expr, null) => {
-                matches!(expr.scalar(graph, row, params), EvalValue::Null) == *null
+                Some(matches!(expr.scalar(graph, row, params), EvalValue::Null) == *null)
             }
-            Self::Other(condition) => graph.evaluate_condition(condition, row, 0, txid, params),
+            Self::Other(condition) => graph.condition_value(condition, row, 0, txid, params),
         }
     }
 }
@@ -267,6 +404,11 @@ impl BoundProjection {
                         .iter()
                         .map(|arg| arg.element(graph, input, params))
                         .collect();
+                    if name == "nodes" {
+                        output.columns.get_index_mut(*slot).unwrap().1[0] =
+                            graph.path_nodes(args.first());
+                        continue;
+                    }
                     let function = graph.functions.read().get(name).cloned();
                     function
                         .map(|function| function(&args).unwrap_or(GraphElement::Null))

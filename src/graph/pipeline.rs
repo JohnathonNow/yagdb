@@ -132,19 +132,16 @@ impl Graph {
         pipeline.check_cancelled()
     }
 
-    pub(super) fn execute_pipeline(
+    /// Visit typed projected rows without serializing or retaining a branch.
+    pub(super) fn visit_pipeline(
         &self,
         steps: &[ExecutionStep],
-        input: &mut ResultSet,
+        input: &ResultSet,
         profile: &mut Option<String>,
         txid: u64,
-        output: &mut String,
-        cursor_mode: bool,
-        #[cfg(not(target_arch = "wasm32"))] sender: Option<
-            &tokio::sync::mpsc::Sender<serde_json::Value>,
-        >,
         params: &HashMap<String, GraphElement>,
-    ) -> Result<Option<(ResultSet, Vec<String>, Vec<ProjectionItem>)>, String> {
+        sink: &mut RowVisitor<'_>,
+    ) -> VisitResult {
         let pipeline = Pipeline {
             graph: self,
             txid,
@@ -179,6 +176,91 @@ impl Graph {
             #[cfg(not(target_arch = "wasm32"))]
             cancel: self.cancel_flag.read().clone(),
         };
+        let stopped = std::cell::Cell::new(false);
+        let mut forward = |row: &ResultSet| {
+            if stopped.get() {
+                return Ok(Break(()));
+            }
+            let flow = sink(row)?;
+            stopped.set(flow.is_break());
+            Ok(flow)
+        };
+        // LIMIT 0 anywhere in this read-only segment needs no upstream work.
+        if !pipeline
+            .windows
+            .borrow()
+            .iter()
+            .any(|window| window.remaining == Some(0))
+        {
+            for row in 0..input.rows {
+                let mut single = ResultSet::new();
+                single.push_row_from(input, row, std::iter::empty::<(&str, GraphElement)>());
+                if pipeline
+                    .visit_steps(steps, 0, &single, &mut forward)?
+                    .is_break()
+                {
+                    break;
+                }
+            }
+        }
+        if !stopped.get() {
+            pipeline.flush(steps, &mut forward)?;
+        }
+        pipeline.check_cancelled()?;
+        if let Some(profile) = profile {
+            for step in steps {
+                if let ExecutionStep::Match(_, Some(plan), ..) = step {
+                    pipeline.write_profile(plan, 0, profile);
+                }
+            }
+            for (index, step) in steps.iter().enumerate() {
+                if let ExecutionStep::With(distinct, items, order, _, limit)
+                | ExecutionStep::Return(distinct, items, order, _, limit) = step
+                {
+                    if let Some(state) = pipeline.projections.borrow().get(&index) {
+                        if items
+                            .iter()
+                            .any(|item| matches!(item, ProjectionItem::Aggregate { .. }))
+                        {
+                            profile.push_str(&format!(
+                                "Aggregate ({} groups retained)\n",
+                                state.groups_retained
+                            ));
+                        }
+                        if order.is_some() {
+                            profile.push_str(&format!(
+                                "{} ({} rows retained)\n",
+                                if limit.is_some() { "TopK" } else { "Sort" },
+                                state.retained
+                            ));
+                        }
+                        if *distinct {
+                            profile.push_str("Distinct\n");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(if stopped.get() {
+            Break(())
+        } else {
+            Continue(())
+        })
+    }
+
+    pub(super) fn execute_pipeline(
+        &self,
+        steps: &[ExecutionStep],
+        input: &mut ResultSet,
+        profile: &mut Option<String>,
+        txid: u64,
+        output: &mut String,
+        cursor_mode: bool,
+        #[cfg(not(target_arch = "wasm32"))] sender: Option<
+            &tokio::sync::mpsc::Sender<serde_json::Value>,
+        >,
+        params: &HashMap<String, GraphElement>,
+    ) -> Result<Option<(ResultSet, Vec<String>, Vec<ProjectionItem>)>, String> {
         let returning = matches!(steps.last(), Some(ExecutionStep::Return(..)));
         let mut collected = ResultSet::new();
         let mut witness = ResultSet::new();
@@ -222,62 +304,9 @@ impl Graph {
             Ok(Continue(()))
         };
 
-        // LIMIT 0 anywhere in this read-only segment needs no upstream work.
-        if !pipeline
-            .windows
-            .borrow()
-            .iter()
-            .any(|window| window.remaining == Some(0))
-        {
-            for row in 0..input.rows {
-                let mut single = ResultSet::new();
-                single.push_row_from(input, row, std::iter::empty::<(&str, GraphElement)>());
-                if pipeline
-                    .visit_steps(steps, 0, &single, &mut sink)?
-                    .is_break()
-                {
-                    break;
-                }
-            }
-        }
-        pipeline.flush(steps, &mut sink)?;
-        pipeline.check_cancelled()?;
+        let _ = self.visit_pipeline(steps, input, profile, txid, params, &mut sink)?;
         if emitted {
             output.push_str("\n]");
-        }
-        if let Some(profile) = profile {
-            for step in steps {
-                if let ExecutionStep::Match(_, Some(plan), ..) = step {
-                    pipeline.write_profile(plan, 0, profile);
-                }
-            }
-            for (index, step) in steps.iter().enumerate() {
-                if let ExecutionStep::With(distinct, items, order, _, limit)
-                | ExecutionStep::Return(distinct, items, order, _, limit) = step
-                {
-                    if let Some(state) = pipeline.projections.borrow().get(&index) {
-                        if items
-                            .iter()
-                            .any(|item| matches!(item, ProjectionItem::Aggregate { .. }))
-                        {
-                            profile.push_str(&format!(
-                                "Aggregate ({} groups retained)\n",
-                                state.groups_retained
-                            ));
-                        }
-                        if order.is_some() {
-                            profile.push_str(&format!(
-                                "{} ({} rows retained)\n",
-                                if limit.is_some() { "TopK" } else { "Sort" },
-                                state.retained
-                            ));
-                        }
-                        if *distinct {
-                            profile.push_str("Distinct\n");
-                        }
-                    }
-                }
-            }
         }
         if returning && cursor_mode {
             let mut keys: Vec<_> = collected.columns.keys().cloned().collect();
@@ -297,7 +326,7 @@ impl Pipeline<'_> {
             .bound_conditions
             .borrow_mut()
             .entry(id)
-            .or_insert_with(|| Rc::new(BoundCondition::new(condition, row)))
+            .or_insert_with(|| Rc::new(BoundCondition::new(condition, row, self.graph)))
             .clone();
         bound.matches(self.graph, row, self.txid, self.params)
     }
@@ -634,8 +663,8 @@ impl Pipeline<'_> {
                             self.graph
                                 .get_property_as_element(row, 0, variable, property),
                         ),
-                        ProjectionItem::Expression { expr, alias } => (
-                            alias.clone().unwrap_or_else(|| "expr".to_string()),
+                        ProjectionItem::Expression { expr, .. } => (
+                            super::reduce::output_key(item),
                             Some(self.graph.evaluate_expression_to_element(
                                 expr,
                                 row,
@@ -1217,7 +1246,7 @@ impl Pipeline<'_> {
         {
             return Ok(Continue(()));
         }
-        let variable_length = rel.length.is_some_and(|length| length != (1, Some(1)));
+        let variable_length = rel.length.is_some();
         let (min, max) = rel.length.unwrap_or((1, Some(1)));
         let target_label = match self.node_label(target) {
             Some(target) => target,
@@ -1277,8 +1306,12 @@ impl Pipeline<'_> {
             Some(label) => label,
             None => return Ok(Continue(())),
         };
-        let edges = self.graph.adjacency(node, incoming, rel_label);
-        for &edge_id in edges.iter() {
+        let direction = if incoming {
+            rel.direction.reversed()
+        } else {
+            rel.direction
+        };
+        for edge_id in self.graph.relationship_edges(node, direction, rel_label) {
             self.check_cancelled()?;
             if path.contains(&edge_id) {
                 continue;
@@ -1287,14 +1320,11 @@ impl Pipeline<'_> {
                 .graph
                 .edges
                 .with_item(edge_id, |edge| {
-                    ((if incoming {
-                        edge.end == node
-                    } else {
-                        edge.start == node
-                    }) && edge.created_by <= self.txid
+                    (edge.created_by <= self.txid
                         && !edge.deleted_by.is_some_and(|deleted| deleted <= self.txid)
                         && self.graph.edge_matches(edge, rel, rel_label))
-                    .then_some(if incoming { edge.start } else { edge.end })
+                    .then(|| direction.target(edge.start, edge.end, node))
+                    .flatten()
                 })
                 .flatten();
             if let Some(end) = end {

@@ -4,12 +4,14 @@ mod expand;
 mod index;
 mod join;
 mod optimizer;
+mod paths;
 mod pipeline;
 mod reduce;
 pub mod result_set;
 mod runtime;
 pub mod storage;
 pub mod types;
+mod union;
 
 pub use element::*;
 pub use result_set::*;
@@ -59,7 +61,7 @@ use crate::planner::{ExecutionStep, PlanNode, QueryPlan};
 use crate::{
     edge::Edge,
     node::Node,
-    parser::{CompareOp, Expression, NodePattern, Path, ProjectionItem, RelPattern},
+    parser::{Expression, NodePattern, Path, ProjectionItem, RelDirection, RelPattern},
 };
 
 pub type CustomFunction =
@@ -1668,7 +1670,7 @@ impl Graph {
         let mut result_set = ResultSet::new();
         result_set.push_row(&HashMap::new());
         if plan.explain {
-            return Ok(format!("{:#?}", plan.steps));
+            return Ok(format!("{:#?}", plan));
         }
 
         self.execute_query_plan(
@@ -1714,6 +1716,19 @@ impl Graph {
         >,
         params: &HashMap<String, GraphElement>,
     ) -> Result<Option<(ResultSet, Vec<String>, Vec<crate::parser::ProjectionItem>)>, String> {
+        if !plan.unions.is_empty() {
+            return self.execute_union(
+                plan,
+                result_set,
+                profile_out,
+                txid,
+                output,
+                cursor_mode,
+                #[cfg(not(target_arch = "wasm32"))]
+                sender,
+                params,
+            );
+        }
         let mut step_idx = 0;
         while step_idx < plan.steps.len() {
             #[cfg(not(target_arch = "wasm32"))]
@@ -2687,18 +2702,8 @@ impl Graph {
                     let mut new_result_set = ResultSet::new();
 
                     // ⚡ BOLT: Precompute output keys outside the hot loops to avoid redundant heap allocations
-                    let precomputed_keys: Vec<String> = items
-                        .iter()
-                        .map(|item| match item {
-                            ProjectionItem::Variable(var) => var.clone(),
-                            ProjectionItem::Property(var, prop) => format!("{}.{}", var, prop),
-                            ProjectionItem::AliasedProperty(_, _, alias) => alias.clone(),
-                            ProjectionItem::Expression { alias, .. } => {
-                                alias.clone().unwrap_or_else(|| "expr".to_string())
-                            }
-                            _ => String::new(),
-                        })
-                        .collect();
+                    let precomputed_keys: Vec<String> =
+                        items.iter().map(reduce::output_key).collect();
 
                     for i in 0..result_set.rows {
                         for (idx, item) in items.iter().enumerate() {
@@ -2856,27 +2861,8 @@ impl Graph {
                         };
 
                     // ⚡ BOLT: Precompute output keys outside the hot loops to avoid redundant heap allocations
-                    let precomputed_keys: Vec<String> = items_vec
-                        .iter()
-                        .map(|item| match item {
-                            ProjectionItem::Variable(var) => var.clone(),
-                            ProjectionItem::AliasedVariable(_, alias) => alias.clone(),
-                            ProjectionItem::Property(var, prop) => format!("{}.{}", var, prop),
-                            ProjectionItem::AliasedProperty(_, _, alias) => alias.clone(),
-                            ProjectionItem::Aggregate { func, expr, alias } => {
-                                alias.clone().unwrap_or_else(|| {
-                                    format!("{}({})", func, crate::parser::format_expr(expr))
-                                })
-                            }
-                            ProjectionItem::Function { func, alias, .. } => {
-                                alias.clone().unwrap_or_else(|| format!("{}()", func))
-                            }
-                            ProjectionItem::Expression { alias, .. } => {
-                                alias.clone().unwrap_or_else(|| "expr".to_string())
-                            }
-                            ProjectionItem::Star => "".to_string(),
-                        })
-                        .collect();
+                    let precomputed_keys: Vec<String> =
+                        items_vec.iter().map(reduce::output_key).collect();
 
                     let mut has_aggregate = false;
                     let mut grouping_items = Vec::new();
@@ -3214,7 +3200,12 @@ impl Graph {
                                                 params,
                                             ));
                                         }
-                                        if let Some(f) =
+                                        if func.eq_ignore_ascii_case("nodes") {
+                                            bindings.push((
+                                                out_key.as_str(),
+                                                self.path_nodes(eval_args.first()),
+                                            ));
+                                        } else if let Some(f) =
                                             self.functions.read().get(&func.to_lowercase())
                                         {
                                             if let Ok(val) = f(&eval_args) {
@@ -3284,7 +3275,12 @@ impl Graph {
                                                 params,
                                             ));
                                         }
-                                        if let Some(f) =
+                                        if func.eq_ignore_ascii_case("nodes") {
+                                            bindings.push((
+                                                out_key.as_str(),
+                                                self.path_nodes(eval_args.first()),
+                                            ));
+                                        } else if let Some(f) =
                                             self.functions.read().get(&func.to_lowercase())
                                         {
                                             if let Ok(val) = f(&eval_args) {
@@ -3534,6 +3530,11 @@ impl Graph {
             self.get_or_add_label("Rel")
         };
 
+        let (start, end) = if pattern.direction == RelDirection::Incoming {
+            (end, start)
+        } else {
+            (start, end)
+        };
         self.add_edge(start, end, vec![label_id], pattern.properties.clone(), txid)
     }
 
@@ -3695,6 +3696,9 @@ impl Graph {
                             );
 
                             for (next_node, edge_id) in matches {
+                                if path_edges.contains(&edge_id) {
+                                    continue;
+                                }
                                 // Only visit if we haven't visited or we can reach it in fewer or equal steps (to allow loops if needed for min_len, though standard BFS finds shortest so first visit is optimal)
                                 // Actually, for min_len > 1, a standard BFS might hit the target early. If we want shortest path matching bounds, we should allow revisiting if dist + 1 <= max_len and we haven't reached min_len.
                                 // Or simpler: Just track visited nodes per path if we really need to find *simple* paths.
@@ -4386,25 +4390,20 @@ impl Graph {
             None => return,
         };
 
-        let start_node_edges = self
-            .nodes
-            .with_item(current_node_id, |n| n.edges.clone())
-            .unwrap();
-
-        for &edge_id in &start_node_edges {
+        for edge_id in self.relationship_edges(current_node_id, rel_pattern.direction, rel_label_id)
+        {
             let edge_matches = self
                 .edges
                 .with_item(edge_id, |edge| {
-                    if edge.start != current_node_id {
-                        return None;
-                    }
                     if path_edges.contains(&edge_id) {
                         return None;
                     }
                     if !self.edge_matches(edge, rel_pattern, rel_label_id) {
                         return None;
                     }
-                    Some(edge.end)
+                    rel_pattern
+                        .direction
+                        .target(edge.start, edge.end, current_node_id)
                 })
                 .unwrap();
 
@@ -4573,8 +4572,6 @@ impl Graph {
             None => return matches,
         };
 
-        let start_node_edges = self.nodes.with_item(start_id, |n| n.edges.clone()).unwrap();
-
         // Pre-check if target is bound
         let target_bound_id = if let Some(var) = &target_node_pattern.variable {
             if let Some(GraphElement::Node(id)) = in_res.get(row_idx, var) {
@@ -4586,13 +4583,10 @@ impl Graph {
             None
         };
 
-        for &edge_id in &start_node_edges {
+        for edge_id in self.relationship_edges(start_id, rel_pattern.direction, rel_label_id) {
             let edge_matches = self
                 .edges
                 .with_item(edge_id, |edge| {
-                    if edge.start != start_id {
-                        return None;
-                    }
                     if let Some(var) = &rel_pattern.variable {
                         if let Some(GraphElement::Edge(eid)) = in_res.get(row_idx, var) {
                             if *eid != edge_id {
@@ -4603,7 +4597,7 @@ impl Graph {
                     if !self.edge_matches(edge, rel_pattern, rel_label_id) {
                         return None;
                     }
-                    Some(edge.end)
+                    rel_pattern.direction.target(edge.start, edge.end, start_id)
                 })
                 .unwrap();
 
@@ -4660,46 +4654,31 @@ impl Graph {
         txid: u64,
         params: &HashMap<String, GraphElement>,
     ) -> bool {
-        match condition {
-            crate::planner::PlannedCondition::And(left, right) => {
-                self.evaluate_condition(left, in_res, row_idx, txid, params)
-                    && self.evaluate_condition(right, in_res, row_idx, txid, params)
-            }
-            crate::planner::PlannedCondition::Or(left, right) => {
-                self.evaluate_condition(left, in_res, row_idx, txid, params)
-                    || self.evaluate_condition(right, in_res, row_idx, txid, params)
-            }
-            crate::planner::PlannedCondition::Not(inner) => {
-                !self.evaluate_condition(inner, in_res, row_idx, txid, params)
-            }
-            crate::planner::PlannedCondition::Compare { left, op, right } => {
-                if let CompareOp::In = op {
-                    if let Expression::List(elements) = right {
-                        let l_val = self.evaluate_expression(left, in_res, row_idx, params);
-                        return elements.iter().any(|item| {
-                            let item_val = self.evaluate_expression(item, in_res, row_idx, params);
-                            l_val.compare(&item_val, &CompareOp::Eq)
-                        });
-                    }
-                    return false;
-                }
+        self.condition_value(condition, in_res, row_idx, txid, params) == Some(true)
+    }
 
-                let l_val = self.evaluate_expression(left, in_res, row_idx, params);
-                let r_val = self.evaluate_expression(right, in_res, row_idx, params);
-                l_val.compare(&r_val, op)
-            }
-            crate::planner::PlannedCondition::IsNull(expr) => {
-                let val = self.evaluate_expression(expr, in_res, row_idx, params);
-                matches!(val, EvalValue::Null)
-            }
-            crate::planner::PlannedCondition::IsNotNull(expr) => {
-                let val = self.evaluate_expression(expr, in_res, row_idx, params);
-                !matches!(val, EvalValue::Null)
-            }
+    fn condition_value(
+        &self,
+        condition: &crate::planner::PlannedCondition,
+        in_res: &ResultSet,
+        row_idx: usize,
+        txid: u64,
+        params: &HashMap<String, GraphElement>,
+    ) -> Option<bool> {
+        if !matches!(condition, crate::planner::PlannedCondition::Exists(_)) {
+            let mut row = ResultSet::new();
+            row.push_row_from(in_res, row_idx, std::iter::empty::<(&str, GraphElement)>());
+            return bound::BoundCondition::new(condition, &row, self)
+                .value(self, &row, txid, params);
+        }
+        match condition {
             crate::planner::PlannedCondition::Exists(query_plan) => {
                 let mut sub_res = ResultSet::new();
                 // ⚡ BOLT: Bypass get_row map allocation per evaluation
                 sub_res.push_row_from(in_res, row_idx, std::iter::empty::<(&str, GraphElement)>());
+                sub_res
+                    .columns
+                    .retain(|name, _| !name.starts_with("_anon_"));
 
                 let mut dummy_profile = None;
                 let _ = self.execute_query_plan(
@@ -4713,8 +4692,9 @@ impl Graph {
                     None,
                     params,
                 );
-                !sub_res.is_empty()
+                return Some(!sub_res.is_empty());
             }
+            _ => unreachable!(),
         }
     }
 
@@ -4760,6 +4740,28 @@ impl Graph {
         params: &HashMap<String, GraphElement>,
     ) -> GraphElement {
         match expr {
+            Expression::None { .. } => {
+                let mut condition = crate::planner::QueryPlanner::plan_condition(
+                    crate::parser::Condition::Boolean(expr.clone()),
+                    &self.labels.read(),
+                    &self.indices.read(),
+                );
+                // Scalar NONE expressions may contain EXISTS subqueries just
+                // like WHERE predicates. Give those patterns their own scope.
+                self.optimize_condition(
+                    &mut condition,
+                    &in_res
+                        .columns
+                        .keys()
+                        .filter(|name| !name.starts_with("_anon_"))
+                        .cloned()
+                        .collect(),
+                    &mut 0,
+                );
+                self.condition_value(&condition, in_res, row_idx, u64::MAX, params)
+                    .map(GraphElement::Boolean)
+                    .unwrap_or(GraphElement::Null)
+            }
             Expression::StringLiteral(s) => GraphElement::String(s.clone()),
             Expression::NumberLiteral(n) => GraphElement::Number(*n),
             Expression::BooleanLiteral(b) => GraphElement::Boolean(*b),
@@ -4770,6 +4772,12 @@ impl Graph {
                 .unwrap_or(GraphElement::Null),
             Expression::Function(func, args) => {
                 let func_lower = func.to_lowercase();
+                if func_lower == "nodes" {
+                    let path = args.first().map(|arg| {
+                        self.evaluate_expression_to_element(arg, in_res, row_idx, params)
+                    });
+                    return self.path_nodes(path.as_ref());
+                }
 
                 // Intercept `labels()`
                 if func_lower == "labels" && args.len() == 1 {
@@ -4876,6 +4884,13 @@ impl Graph {
             Expression::Math(left, op, right) => {
                 let left_val = self.evaluate_expression_to_element(left, in_res, row_idx, params);
                 let right_val = self.evaluate_expression_to_element(right, in_res, row_idx, params);
+                if matches!(op, crate::parser::MathOp::Add) {
+                    if let (GraphElement::String(left), GraphElement::String(right)) =
+                        (&left_val, &right_val)
+                    {
+                        return GraphElement::String(format!("{}{}", left, right));
+                    }
+                }
                 if let (GraphElement::Number(l), GraphElement::Number(r)) = (left_val, right_val) {
                     match op {
                         crate::parser::MathOp::Add => GraphElement::Number(l + r),
@@ -4912,6 +4927,12 @@ impl Graph {
         params: &'a HashMap<String, GraphElement>,
     ) -> EvalValue<'a> {
         match expr {
+            Expression::None { .. } => {
+                match self.evaluate_expression_to_element(expr, in_res, row_idx, params) {
+                    GraphElement::Boolean(value) => EvalValue::Boolean(value),
+                    _ => EvalValue::Null,
+                }
+            }
             Expression::StringLiteral(s) => EvalValue::String(Cow::Borrowed(s.as_str())),
             Expression::NumberLiteral(n) => EvalValue::Number(*n),
             Expression::BooleanLiteral(b) => EvalValue::Boolean(*b),
@@ -4950,6 +4971,14 @@ impl Graph {
             }
             Expression::Function(func, args) => {
                 let func_lower = func.to_lowercase();
+                if func_lower == "nodes" {
+                    let value = self.evaluate_expression_to_element(expr, in_res, row_idx, params);
+                    return if value == GraphElement::Null {
+                        EvalValue::Null
+                    } else {
+                        EvalValue::String(self.format_element(&value).into())
+                    };
+                }
 
                 // Intercept `labels()`
                 if func_lower == "labels" && args.len() == 1 {
@@ -5080,6 +5109,13 @@ impl Graph {
             Expression::Math(left, op, right) => {
                 let left_val = self.evaluate_expression(left, in_res, row_idx, params);
                 let right_val = self.evaluate_expression(right, in_res, row_idx, params);
+                if matches!(op, crate::parser::MathOp::Add) {
+                    if let (EvalValue::String(left), EvalValue::String(right)) =
+                        (&left_val, &right_val)
+                    {
+                        return EvalValue::String(format!("{}{}", left, right).into());
+                    }
+                }
                 if let (EvalValue::Number(l), EvalValue::Number(r)) = (left_val, right_val) {
                     match op {
                         crate::parser::MathOp::Add => EvalValue::Number(l + r),

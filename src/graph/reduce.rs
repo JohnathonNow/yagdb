@@ -16,12 +16,12 @@ pub(super) fn output_key(item: &ProjectionItem) -> String {
         ProjectionItem::Aggregate { func, expr, alias } => alias
             .clone()
             .unwrap_or_else(|| format!("{}({})", func, crate::parser::format_expr(expr))),
-        ProjectionItem::Function { func, alias, .. } => {
-            alias.clone().unwrap_or_else(|| format!("{}()", func))
-        }
-        ProjectionItem::Expression { alias, .. } => {
-            alias.clone().unwrap_or_else(|| "expr".to_string())
-        }
+        ProjectionItem::Function { func, args, alias } => alias.clone().unwrap_or_else(|| {
+            crate::parser::format_expr(&Expression::Function(func.clone(), args.clone()))
+        }),
+        ProjectionItem::Expression { expr, alias } => alias
+            .clone()
+            .unwrap_or_else(|| crate::parser::format_expr(expr)),
         ProjectionItem::Star => String::new(),
     }
 }

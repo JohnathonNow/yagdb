@@ -23,6 +23,34 @@ pub struct RelPattern {
     pub label: Option<String>,
     pub properties: HashMap<String, crate::property::PropertyValue>,
     pub length: Option<(usize, Option<usize>)>,
+    pub direction: RelDirection,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RelDirection {
+    Outgoing,
+    Incoming,
+    Undirected,
+}
+
+impl RelDirection {
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::Outgoing => Self::Incoming,
+            Self::Incoming => Self::Outgoing,
+            Self::Undirected => Self::Undirected,
+        }
+    }
+
+    pub(crate) fn target(self, start: usize, end: usize, node: usize) -> Option<usize> {
+        match self {
+            Self::Outgoing if start == node => Some(end),
+            Self::Incoming if end == node => Some(start),
+            Self::Undirected if start == node => Some(end),
+            Self::Undirected if end == node => Some(start),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -61,6 +89,11 @@ pub enum Expression {
     List(Vec<Expression>),
     Map(std::collections::HashMap<String, Expression>),
     Math(Box<Expression>, MathOp, Box<Expression>),
+    None {
+        variable: String,
+        list: Box<Expression>,
+        predicate: Box<Condition>,
+    },
 }
 
 pub fn format_expr(expr: &Expression) -> String {
@@ -99,6 +132,45 @@ pub fn format_expr(expr: &Expression) -> String {
             };
             format!("{} {} {}", format_expr(left), op_str, format_expr(right))
         }
+        Expression::None {
+            variable,
+            list,
+            predicate,
+        } => format!(
+            "none({} IN {} WHERE {})",
+            variable,
+            format_expr(list),
+            format_condition(predicate)
+        ),
+    }
+}
+
+fn format_condition(condition: &Condition) -> String {
+    match condition {
+        Condition::Boolean(expr) => format_expr(expr),
+        Condition::HasLabel { variable, label } => format!("{}:{}", variable, label),
+        Condition::And(a, b) => format!("({} AND {})", format_condition(a), format_condition(b)),
+        Condition::Or(a, b) => format!("({} OR {})", format_condition(a), format_condition(b)),
+        Condition::Not(inner) => format!("NOT ({})", format_condition(inner)),
+        Condition::Compare { left, op, right } => {
+            let op = match op {
+                CompareOp::Eq => "=",
+                CompareOp::Neq => "<>",
+                CompareOp::Gt => ">",
+                CompareOp::Gte => ">=",
+                CompareOp::Lt => "<",
+                CompareOp::Lte => "<=",
+                CompareOp::StartsWith => "STARTS WITH",
+                CompareOp::EndsWith => "ENDS WITH",
+                CompareOp::Contains => "CONTAINS",
+                CompareOp::In => "IN",
+                CompareOp::RegexMatch => "=~",
+            };
+            format!("{} {} {}", format_expr(left), op, format_expr(right))
+        }
+        Condition::IsNull(expr) => format!("{} IS NULL", format_expr(expr)),
+        Condition::IsNotNull(expr) => format!("{} IS NOT NULL", format_expr(expr)),
+        Condition::Exists(query) => format!("EXISTS {{ {:?} }}", query),
     }
 }
 
@@ -119,6 +191,11 @@ pub enum CompareOp {
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Condition {
+    Boolean(Expression),
+    HasLabel {
+        variable: String,
+        label: String,
+    },
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
     Not(Box<Condition>),
@@ -221,6 +298,8 @@ pub struct Query {
     pub explain: bool,
     pub profile: bool,
     pub clauses: Vec<Clause>,
+    /// Each boolean selects UNION ALL rather than UNION DISTINCT.
+    pub unions: Vec<(bool, Query)>,
 }
 
 fn ws<'a, F, O, E: nom::error::ParseError<&'a str>>(
@@ -234,6 +313,23 @@ where
 
 fn identifier(input: &str) -> IResult<&str, &str> {
     recognize(pair(alpha1, many0(alt((alphanumeric1, tag("_"))))))(input)
+}
+
+fn keyword(word: &'static str) -> impl FnMut(&str) -> IResult<&str, &str> {
+    move |input| {
+        let (rest, matched) = nom::bytes::complete::tag_no_case(word)(input)?;
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            return Err(nom::Err::Error(Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )));
+        }
+        Ok((rest, matched))
+    }
 }
 
 fn string_literal(input: &str) -> IResult<&str, &str> {
@@ -311,12 +407,30 @@ fn var_length(input: &str) -> IResult<&str, (usize, Option<usize>)> {
 }
 
 fn rel_pattern(input: &str) -> IResult<&str, RelPattern> {
-    let (input, _) = ws(tag("-["))(input)?;
-    let (input, variable) = opt(ws(identifier))(input)?;
-    let (input, label) = opt(preceded(ws(char(':')), ws(identifier)))(input)?;
-    let (input, props) = opt(ws(properties))(input)?;
-    let (input, length) = opt(ws(var_length))(input)?;
-    let (input, _) = ws(tag("]->"))(input)?;
+    let (input, left) = ws(alt((tag("<-"), tag("-"))))(input)?;
+    let (input, details) = opt(delimited(
+        ws(char('[')),
+        tuple((
+            opt(ws(identifier)),
+            opt(preceded(ws(char(':')), ws(identifier))),
+            opt(ws(properties)),
+            opt(ws(var_length)),
+        )),
+        ws(char(']')),
+    ))(input)?;
+    let (input, right) = ws(alt((tag("->"), tag("-"))))(input)?;
+    let direction = match (left, right) {
+        ("-", "->") => RelDirection::Outgoing,
+        ("<-", "-") => RelDirection::Incoming,
+        ("-", "-") => RelDirection::Undirected,
+        _ => {
+            return Err(nom::Err::Error(Error::new(
+                input,
+                nom::error::ErrorKind::Tag,
+            )))
+        }
+    };
+    let (variable, label, props, length) = details.unwrap_or((None, None, None, None));
 
     Ok((
         input,
@@ -325,6 +439,7 @@ fn rel_pattern(input: &str) -> IResult<&str, RelPattern> {
             label: label.map(|s| s.to_string()),
             properties: props.unwrap_or_default(),
             length,
+            direction,
         },
     ))
 }
@@ -416,6 +531,24 @@ fn parameter(input: &str) -> IResult<&str, Expression> {
 
 fn primary_expression(input: &str) -> IResult<&str, Expression> {
     alt((
+        |input| {
+            let (input, _) = ws(keyword("NONE"))(input)?;
+            let (input, _) = ws(char('('))(input)?;
+            let (input, variable) = ws(identifier)(input)?;
+            let (input, _) = ws(keyword("IN"))(input)?;
+            let (input, list) = expression(input)?;
+            let (input, _) = ws(keyword("WHERE"))(input)?;
+            let (input, predicate) = condition_or(input)?;
+            let (input, _) = ws(char(')'))(input)?;
+            Ok((
+                input,
+                Expression::None {
+                    variable: variable.to_string(),
+                    list: Box::new(list),
+                    predicate: Box::new(predicate),
+                },
+            ))
+        },
         delimited(ws(char('(')), expression, ws(char(')'))),
         map(ws(string_literal), |s| {
             Expression::StringLiteral(s.to_string())
@@ -521,6 +654,7 @@ fn compare_op(input: &str) -> IResult<&str, CompareOp> {
         map(tag(">="), |_| CompareOp::Gte),
         map(tag("<="), |_| CompareOp::Lte),
         map(tag("!="), |_| CompareOp::Neq),
+        map(tag("<>"), |_| CompareOp::Neq),
         map(tag(">"), |_| CompareOp::Gt),
         map(tag("<"), |_| CompareOp::Lt),
         map(tag("=~"), |_| CompareOp::RegexMatch),
@@ -544,22 +678,15 @@ fn condition_base(input: &str) -> IResult<&str, Condition> {
             tuple((
                 ws(nom::bytes::complete::tag_no_case("EXISTS")),
                 ws(char('{')),
-                nom::multi::many0(ws(clause)),
+                query_body,
                 ws(char('}')),
             )),
-            |(_, _, clauses, _)| {
-                Condition::Exists(Box::new(Query {
-                    explain: false,
-                    profile: false,
-                    clauses,
-                }))
-            },
+            |(_, _, query, _)| Condition::Exists(Box::new(query)),
         ),
         map(
-            tuple((ws(alt((tag("NOT"), tag("not")))), ws(condition_base))),
+            tuple((ws(keyword("NOT")), ws(condition_base))),
             |(_, cond)| Condition::Not(Box::new(cond)),
         ),
-        delimited(ws(char('(')), ws(condition_or), ws(char(')'))),
         map(
             tuple((
                 expression,
@@ -581,16 +708,23 @@ fn condition_base(input: &str) -> IResult<&str, Condition> {
             tuple((expression, ws(compare_op), expression)),
             |(left, op, right)| Condition::Compare { left, op, right },
         ),
+        map(
+            tuple((ws(identifier), ws(char(':')), ws(identifier))),
+            |(variable, _, label)| Condition::HasLabel {
+                variable: variable.to_string(),
+                label: label.to_string(),
+            },
+        ),
+        // Try scalar comparisons first: `(n.age + 1) > 2` must not be
+        // consumed as a standalone parenthesized boolean expression.
+        delimited(ws(char('(')), ws(condition_or), ws(char(')'))),
+        map(expression, Condition::Boolean),
     ))(input)
 }
 
 fn condition_and(input: &str) -> IResult<&str, Condition> {
     let (mut input, mut cond) = condition_base(input)?;
-    while let Ok((next_input_after, _)) = ws(alt((
-        tag::<&str, &str, Error<&str>>("AND"),
-        tag::<&str, &str, Error<&str>>("and"),
-    )))(input)
-    {
+    while let Ok((next_input_after, _)) = ws(keyword("AND"))(input) {
         let (next_input_after, right) = condition_base(next_input_after)?;
         cond = Condition::And(Box::new(cond), Box::new(right));
         input = next_input_after;
@@ -600,11 +734,7 @@ fn condition_and(input: &str) -> IResult<&str, Condition> {
 
 fn condition_or(input: &str) -> IResult<&str, Condition> {
     let (mut input, mut cond) = condition_and(input)?;
-    while let Ok((next_input_after, _)) = ws(alt((
-        tag::<&str, &str, Error<&str>>("OR"),
-        tag::<&str, &str, Error<&str>>("or"),
-    )))(input)
-    {
+    while let Ok((next_input_after, _)) = ws(keyword("OR"))(input) {
         let (next_input_after, right) = condition_and(next_input_after)?;
         cond = Condition::Or(Box::new(cond), Box::new(right));
         input = next_input_after;
@@ -929,16 +1059,9 @@ fn delete_clause(input: &str) -> IResult<&str, Clause> {
 fn call_clause(input: &str) -> IResult<&str, Clause> {
     let (input, _) = ws(alt((tag("CALL"), tag("call"))))(input)?;
     let (input, _) = ws(char('{'))(input)?;
-    let (input, clauses) = many1(ws(clause))(input)?;
+    let (input, query) = query_body(input)?;
     let (input, _) = ws(char('}'))(input)?;
-    Ok((
-        input,
-        Clause::Call(Box::new(Query {
-            explain: false,
-            profile: false,
-            clauses,
-        })),
-    ))
+    Ok((input, Clause::Call(Box::new(query))))
 }
 
 fn clause(input: &str) -> IResult<&str, Clause> {
@@ -958,16 +1081,44 @@ fn clause(input: &str) -> IResult<&str, Clause> {
     ))(input)
 }
 
-pub fn parse_query(input: &str) -> IResult<&str, Query> {
-    let (input, explain_opt) = opt(ws(alt((tag("EXPLAIN"), tag("explain")))))(input)?;
-    let (input, profile_opt) = opt(ws(alt((tag("PROFILE"), tag("profile")))))(input)?;
-    let (input, clauses) = all_consuming(many0(ws(clause)))(input)?;
+fn query_body(input: &str) -> IResult<&str, Query> {
+    let (mut input, clauses) = many1(ws(clause))(input)?;
+    let mut unions = Vec::new();
+    while let Ok((next, _)) = ws(keyword("UNION"))(input) {
+        let (next, all) = opt(ws(keyword("ALL")))(next)?;
+        let (next, _) = if all.is_none() {
+            opt(ws(keyword("DISTINCT")))(next)?
+        } else {
+            (next, None)
+        };
+        let (next, clauses) = many1(ws(clause))(next)?;
+        unions.push((
+            all.is_some(),
+            Query {
+                explain: false,
+                profile: false,
+                clauses,
+                unions: Vec::new(),
+            },
+        ));
+        input = next;
+    }
     Ok((
         input,
         Query {
-            explain: explain_opt.is_some(),
-            profile: profile_opt.is_some(),
+            explain: false,
+            profile: false,
             clauses,
+            unions,
         },
     ))
+}
+
+pub fn parse_query(input: &str) -> IResult<&str, Query> {
+    let (input, explain_opt) = opt(ws(alt((tag("EXPLAIN"), tag("explain")))))(input)?;
+    let (input, profile_opt) = opt(ws(alt((tag("PROFILE"), tag("profile")))))(input)?;
+    let (input, mut query) = all_consuming(ws(query_body))(input)?;
+    query.explain = explain_opt.is_some();
+    query.profile = profile_opt.is_some();
+    Ok((input, query))
 }

@@ -63,10 +63,7 @@ impl Graph {
             } if pattern == source_pattern => Some((property, value)),
             _ => return None,
         };
-        if rel_pattern
-            .length
-            .is_some_and(|length| length != (1, Some(1)))
-        {
+        if rel_pattern.length.is_some() {
             return None;
         }
         let targets = match target_pattern
@@ -114,8 +111,8 @@ impl Graph {
             if !matches {
                 continue;
             }
-            let edges = self.adjacency(target_id, true, rel_label);
-            for &edge_id in edges.iter() {
+            let direction = rel_pattern.direction.reversed();
+            for edge_id in self.relationship_edges(target_id, direction, rel_label) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Some(Err("Query cancelled".to_string()));
@@ -132,11 +129,11 @@ impl Graph {
                 let source_id = match self
                     .edges
                     .with_item(edge_id, |edge| {
-                        (edge.end == target_id
-                            && edge.created_by <= txid
+                        (edge.created_by <= txid
                             && !edge.deleted_by.is_some_and(|deleted| deleted <= txid)
                             && self.edge_matches(edge, rel_pattern, rel_label))
-                        .then_some(edge.start)
+                        .then(|| direction.target(edge.start, edge.end, target_id))
+                        .flatten()
                     })
                     .flatten()
                 {

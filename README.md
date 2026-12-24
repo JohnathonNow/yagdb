@@ -12,12 +12,16 @@
   - **MATCH:** Matches patterns in the graph.
     - Nodes: `MATCH (n:Person)`
     - Relationships: `MATCH (a)-[r:KNOWS]->(b)`
+    - Incoming and undirected relationships: `MATCH (a)<-[:KNOWS]-(b)`, `MATCH (a)-[:KNOWS]-(b)`, `MATCH (a)--(b)`
     - Variable Length Paths: `MATCH (a)-[*1..3]->(b)`
     - Bound Variables to Paths: `MATCH p = (a)-[*1..3]->(b)`
-  - **WHERE:** Filters results based on conditions. Supports AND, OR, NOT, and comparison operators (`=`, `!=`, `<`, `>`, `<=`, `>=`, `=~`).
+    - A relationship can appear only once within a `MATCH`, including comma-separated patterns and variable-length segments. Nodes may repeat; separate `MATCH` clauses can reuse relationships.
+  - **WHERE:** Filters results based on conditions. Supports AND, OR, NOT, and comparison operators (`=`, `!=`, `<>`, `<`, `>`, `<=`, `>=`, `=~`).
     - Property comparison: `MATCH (n:Person) WHERE n.age > 25`
     - Regex match: `MATCH (n:Person) WHERE n.name =~ '(?i)^a.*'`
     - Boolean logic: `MATCH (n:Person) WHERE n.age > 25 AND NOT n.name = 'Bob'`
+    - Boolean expressions and label predicates: `MATCH (n:Person) WHERE TRUE AND NOT n:Ignore RETURN n`
+    - Scoped list predicates: `MATCH p=(a)--(b) WHERE NONE(n IN nodes(p) WHERE n:Ignore) RETURN p`. `NONE` stops at the first true predicate, returns true for an empty list, and preserves null when the result is unknown.
   - **RETURN:** Specifies what to include in the query result. Supports aliasing.
     - Variables: `RETURN n, r`
     - Properties: `RETURN n.name, n.age`
@@ -42,11 +46,15 @@
     - `UNWIND [1, 2, 3] AS x RETURN x`
   - **CALL:** Executes a subquery.
     - `MATCH (n:Person) CALL { WITH n MATCH (n)-[:KNOWS]->(m) RETURN m } RETURN n, m`
+  - **UNION:** Combines independent query branches returning the same column names. `UNION` and `UNION DISTINCT` remove duplicate complete rows; `UNION ALL` preserves duplicates.
+    - `MATCH (n:Person) RETURN n.name AS name UNION MATCH (n:Company) RETURN n.name AS name`
   - **Expressions:**
     - Property Access: `n.name`
     - Literals: Strings (`'Alice'`), Numbers (`42`, `3.14`), Booleans (`true`, `false`)
     - Variables: `n`, `r`, `p`
     - Functions: `rand()` is supported.
+    - `nodes(p)` returns every node in path order, including anonymous nodes, repeated nodes, and variable-length intermediates. A null path produces null.
+    - String concatenation: `n.firstname + ' ' + n.lastname` (a missing operand produces null).
   - **PROFILE:** Prefixing a query with `PROFILE` outputs the execution plan instead of executing the query.
     - `PROFILE MATCH (n:Person) RETURN n`
 - **Graph Engine**: Native Rust graph execution engine utilizing Depth-First Search (DFS) for path finding.
@@ -116,6 +124,8 @@ curl -N -X POST -H "Content-Type: text/plain" \
 Matching, cross products, filters, plain projections, and `UNWIND` pass rows incrementally between clauses. `SKIP` and `LIMIT` apply as qualifying rows arrive; a satisfied limit or disconnected stream stops upstream work. Node scans cache compact candidate IDs, and property joins retain a hash table of their build input.
 
 `/query_stream` delivers rows as server-sent events through a bounded buffer. `/query` and the embedded `execute` API still build the final JSON response string, and cursors retain their final result rows. Aggregates retain accumulator state per group; `COLLECT` and `UNIQUE` also retain their returned values. `DISTINCT` emits new values as they arrive and can stop at a limit. `ORDER BY` with a limit keeps the best `SKIP + LIMIT` rows in a bounded heap. Sorting without a limit, `CALL`, writes, and large final results still need corresponding memory.
+
+`UNION` streams projected rows and retains structural keys proportional to the number and size of distinct rows. There is no configured memory cap or disk spill for these keys. `UNION ALL` retains no deduplication set; either mode stops producing rows when its stream closes. Branch-local sorting, aggregates, `CALL`, writes, and cursor results retain their usual state. UNION queries support parameters, cached plans, cursors, `EXPLAIN`, and `PROFILE`.
 
 Label scans use a reusable label membership directory. Equality joins, local filters, and selective path anchors are planned before execution; parameterized lookups can probe existing indexes for each incoming row. B-tree indexes support range predicates, and composite indexes support equality lookups:
 
