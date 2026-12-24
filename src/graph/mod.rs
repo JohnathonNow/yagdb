@@ -9,6 +9,7 @@ mod pipeline;
 mod reduce;
 pub mod result_set;
 mod runtime;
+mod snapshot;
 pub mod storage;
 pub mod types;
 mod union;
@@ -34,15 +35,6 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn default_cancel_flag() -> parking_lot::RwLock<Arc<AtomicBool>> {
-    parking_lot::RwLock::new(Arc::new(AtomicBool::new(false)))
-}
-
-fn default_ast_cache() -> parking_lot::RwLock<indexmap::IndexMap<String, crate::parser::Query>> {
-    parking_lot::RwLock::new(indexmap::IndexMap::new())
-}
 
 #[derive(Default)]
 pub struct Metrics {
@@ -77,6 +69,7 @@ pub struct CursorState {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(from = "snapshot::LoadedGraph")]
 pub struct Graph {
     #[serde(skip)]
     pub(crate) runtime: runtime::Runtime,
@@ -88,14 +81,13 @@ pub struct Graph {
     #[cfg(not(target_arch = "wasm32"))]
     pub wal_file: parking_lot::Mutex<Option<File>>,
     #[serde(skip)]
-    #[serde(default = "default_cancel_flag")]
     #[cfg(not(target_arch = "wasm32"))]
     pub cancel_flag: parking_lot::RwLock<Arc<AtomicBool>>,
     #[serde(skip)]
     pub next_txid: std::sync::atomic::AtomicU64,
     #[serde(skip)]
     pub functions: parking_lot::RwLock<HashMap<String, CustomFunction>>,
-    #[serde(skip, default = "default_ast_cache")]
+    #[serde(skip)]
     pub ast_cache: parking_lot::RwLock<indexmap::IndexMap<String, crate::parser::Query>>,
     #[serde(skip)]
     pub cursors: parking_lot::RwLock<HashMap<String, CursorState>>,
@@ -118,11 +110,7 @@ impl Graph {
         let mut graph = if let Ok(mut snapshot_file) = File::open(snapshot_path) {
             let mut buffer = Vec::new();
             snapshot_file.read_to_end(&mut buffer).unwrap();
-            let mut g: Graph = bincode::deserialize(&buffer).unwrap();
-            g.wal_file = parking_lot::Mutex::new(None);
-            g.next_txid = std::sync::atomic::AtomicU64::new(1);
-            g.register_default_functions();
-            g
+            bincode::deserialize(&buffer).unwrap()
         } else {
             Self::new()
         };
@@ -159,6 +147,7 @@ impl Graph {
                             Node::new(id.clone(), vec![label], vec![], properties.clone(), 0);
                         graph.nodes.push_item(node);
                         let node_id = graph.nodes.len_items() - 1;
+                        graph.note_node_added(label, node_id);
 
                         // Update indices if any apply
                         if let Some(label_indices) = graph.indices.write().get_mut(&label) {
@@ -247,6 +236,7 @@ impl Graph {
                             .unwrap();
 
                         if added {
+                            graph.invalidate_label_index();
                             if let Some(label_indices) = graph.indices.write().get_mut(&label_id) {
                                 for (key, val) in properties {
                                     if let Some(prop_index) = label_indices.get_mut(key.as_str()) {
@@ -340,6 +330,7 @@ impl Graph {
                                 n.labels.clone()
                             })
                             .unwrap();
+                        graph.invalidate_label_index();
                         for (label_id, label_indices) in graph.indices.write().iter_mut() {
                             if has_label.contains(label_id) {
                                 for (_, prop_index) in label_indices.iter_mut() {
@@ -398,6 +389,7 @@ impl Graph {
                                 n.properties.clone()
                             })
                             .unwrap();
+                        graph.invalidate_label_index();
 
                         if let Some(label_indices) = graph.indices.write().get_mut(&label_id) {
                             for (key, val) in properties {
@@ -431,7 +423,10 @@ impl Graph {
             needs_snapshot = true; // No wal implies we probably don't have a snapshot, create it
         }
 
-        graph.invalidate_caches();
+        // Snapshot decoding already recovered the clock and label membership.
+        // WAL label changes may have invalidated membership; finish that work
+        // here so the first request never has to scan the graph for it.
+        drop(graph.ensure_label_index());
         if needs_snapshot {
             graph.rebuild_composites();
         }

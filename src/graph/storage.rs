@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Seek;
+use std::marker::PhantomData;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
@@ -46,10 +47,59 @@ impl<'de, T: Serialize + serde::de::DeserializeOwned + Clone> Deserialize<'de> f
     where
         D: serde::Deserializer<'de>,
     {
-        let vec = Vec::<T>::deserialize(deserializer)?;
-        let vec = vec.into_iter().map(parking_lot::RwLock::new).collect();
-        Ok(ItemStorage::Memory(parking_lot::RwLock::new(vec)))
+        deserialize_items(deserializer, |_, _| {})
     }
+}
+
+/// Observe each record while loading it directly into its final storage slot.
+pub(super) fn deserialize_items<'de, D, T, F>(
+    deserializer: D,
+    observe: F,
+) -> Result<ItemStorage<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Serialize + serde::de::DeserializeOwned + Clone,
+    F: FnMut(usize, &T),
+{
+    struct ItemsVisitor<T, F> {
+        observe: F,
+        marker: PhantomData<T>,
+    }
+
+    impl<'de, T, F> serde::de::Visitor<'de> for ItemsVisitor<T, F>
+    where
+        T: Serialize + serde::de::DeserializeOwned + Clone,
+        F: FnMut(usize, &T),
+    {
+        type Value = ItemStorage<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a sequence of graph records")
+        }
+
+        fn visit_seq<A>(mut self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            // Bound the initial allocation even if an invalid snapshot advertises
+            // an enormous sequence. The vector grows as records arrive.
+            let capacity = sequence
+                .size_hint()
+                .unwrap_or(0)
+                .min(1024 * 1024 / std::mem::size_of::<parking_lot::RwLock<T>>().max(1));
+            let mut items = Vec::with_capacity(capacity);
+            while let Some(item) = sequence.next_element()? {
+                (self.observe)(items.len(), &item);
+                items.push(parking_lot::RwLock::new(item));
+            }
+            Ok(ItemStorage::Memory(parking_lot::RwLock::new(items)))
+        }
+    }
+
+    deserializer.deserialize_seq(ItemsVisitor {
+        observe,
+        marker: PhantomData,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
