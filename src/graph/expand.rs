@@ -1,6 +1,8 @@
+use super::pipeline::{RowVisitor, VisitResult};
 use super::{Graph, GraphElement, ResultSet};
 use crate::parser::{NodePattern, RelPattern};
 use crate::planner::PlanNode;
+use std::ops::ControlFlow::{Break, Continue};
 
 impl Graph {
     /// Expand incoming edges from an already bound target instead of first
@@ -17,6 +19,36 @@ impl Graph {
         limit: Option<usize>,
         txid: u64,
     ) -> bool {
+        self.visit_bound_target_expand(
+            source,
+            source_pattern,
+            rel_pattern,
+            target_pattern,
+            input,
+            txid,
+            &mut |row| {
+                out.push_row_from(row, 0, std::iter::empty::<(&str, GraphElement)>());
+                Ok(if limit.is_some_and(|limit| out.rows >= limit) {
+                    Break(())
+                } else {
+                    Continue(())
+                })
+            },
+        )
+        .is_some()
+    }
+
+    /// None means the general path executor must handle this pattern.
+    pub(super) fn visit_bound_target_expand(
+        &self,
+        source: &PlanNode,
+        source_pattern: &NodePattern,
+        rel_pattern: &RelPattern,
+        target_pattern: &NodePattern,
+        input: &ResultSet,
+        txid: u64,
+        emit: &mut RowVisitor<'_>,
+    ) -> Option<VisitResult> {
         let index_constraint = match source {
             PlanNode::FullNodeScan { pattern } | PlanNode::NodeLabelLookup { pattern, .. }
                 if pattern == source_pattern =>
@@ -29,13 +61,13 @@ impl Graph {
                 value,
                 ..
             } if pattern == source_pattern => Some((property, value)),
-            _ => return false,
+            _ => return None,
         };
         if rel_pattern
             .length
             .is_some_and(|length| length != (1, Some(1)))
         {
-            return false;
+            return None;
         }
         let targets = match target_pattern
             .variable
@@ -49,7 +81,7 @@ impl Graph {
             {
                 targets
             }
-            _ => return false,
+            _ => return None,
         };
         let (source_label, rel_label, target_label) = match (
             self.resolve_node_label(source_pattern),
@@ -57,19 +89,17 @@ impl Graph {
             self.resolve_node_label(target_pattern),
         ) {
             (Some(source), Some(rel), Some(target)) => (source, rel, target),
-            _ => return true,
+            _ => return Some(Ok(Continue(()))),
         };
 
         #[cfg(not(target_arch = "wasm32"))]
         let cancel_flag = self.cancel_flag.read().clone();
 
+        let mut result = ResultSet::new();
         for (row, target) in targets.iter().enumerate() {
             #[cfg(not(target_arch = "wasm32"))]
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return true;
-            }
-            if limit.is_some_and(|limit| out.rows >= limit) {
-                return true;
+                return Some(Err("Query cancelled".to_string()));
             }
             let target_id = match target {
                 GraphElement::Node(id) => *id,
@@ -92,7 +122,7 @@ impl Graph {
             for edge_id in edges {
                 #[cfg(not(target_arch = "wasm32"))]
                 if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    return true;
+                    return Some(Err("Query cancelled".to_string()));
                 }
                 if let Some(bound) = rel_pattern
                     .variable
@@ -144,13 +174,15 @@ impl Graph {
                         .variable
                         .as_ref()
                         .map(|var| (var.as_str(), GraphElement::Edge(edge_id)));
-                    out.push_row_from(input, row, node.into_iter().chain(rel));
-                    if limit.is_some_and(|limit| out.rows >= limit) {
-                        return true;
+                    result.clear();
+                    result.push_row_from(input, row, node.into_iter().chain(rel));
+                    match emit(&result) {
+                        Ok(Continue(())) => {}
+                        stopped => return Some(stopped),
                     }
                 }
             }
         }
-        true
+        Some(Ok(Continue(())))
     }
 }

@@ -492,7 +492,7 @@ async fn handle_query_stream(
 
     let (q, params) = parse_query_request(&body);
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _guard = CancelGuard(cancel.clone());
+    let cancel_guard = CancelGuard(cancel.clone());
     let g = graph.clone();
     *g.cancel_flag.write() = cancel;
     let guard = GraphGuard { g };
@@ -503,6 +503,8 @@ async fn handle_query_stream(
     });
 
     let stream = async_stream::stream! {
+        // The response body owns cancellation until completion or disconnect.
+        let _cancel_guard = cancel_guard;
         loop {
             match rx.recv().await {
                 Some(val) => {
@@ -546,6 +548,45 @@ fn main() {}
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "cluster"))]
+    #[tokio::test]
+    async fn query_stream_stays_active_until_the_response_body_is_dropped() {
+        use axum::body::HttpBody;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+        use yagdb::property::PropertyValue;
+
+        let graph = Arc::new(Graph::new());
+        for label in ["A", "B"] {
+            let label = graph.get_or_add_label(label);
+            for key in 0..20 {
+                graph.add_node(
+                    label,
+                    HashMap::from([("key".to_string(), PropertyValue::Number(key as f64))]),
+                    0,
+                );
+            }
+        }
+        let response = handle_query_stream(
+            axum::http::HeaderMap::new(),
+            State(graph.clone()),
+            "MATCH (a:A), (b:B) RETURN a.key AS a, b.key AS b".to_string(),
+        )
+        .await
+        .into_response();
+        let cancel = graph.cancel_flag.read().clone();
+        let mut body = response.into_body();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&first).unwrap().contains("\"a\""));
+        assert!(!cancel.load(Ordering::Relaxed));
+        drop(body);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn test_cypher_create_and_match() {

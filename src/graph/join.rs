@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 // Numeric strings can compare equal to numbers in WHERE. Use a common hash
 // bucket, then check the original values: '01' = 1, but '01' != '1'.
-fn hash_key_value(value: EvalValue<'_>) -> Option<PropertyValue> {
+pub(super) fn hash_key_value(value: EvalValue<'_>) -> Option<PropertyValue> {
     match value {
         EvalValue::String(value) => match value.parse::<f64>() {
             Ok(number) if !number.is_nan() => Some(PropertyValue::Number(number)),

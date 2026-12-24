@@ -1,6 +1,7 @@
 pub mod element;
 mod expand;
 mod join;
+mod pipeline;
 pub mod result_set;
 pub mod storage;
 pub mod types;
@@ -1752,11 +1753,39 @@ impl Graph {
         >,
         params: &HashMap<String, GraphElement>,
     ) -> Result<Option<(ResultSet, Vec<String>, Vec<crate::parser::ProjectionItem>)>, String> {
-        for step in &plan.steps {
+        let mut step_idx = 0;
+        while step_idx < plan.steps.len() {
             #[cfg(not(target_arch = "wasm32"))]
             if self.cancel_flag.read().load(Ordering::Relaxed) {
                 return Err("Query cancelled".to_string());
             }
+            let start = step_idx;
+            while step_idx < plan.steps.len() && pipeline::can_pipeline(&plan.steps[step_idx]) {
+                let returning = matches!(plan.steps[step_idx], ExecutionStep::Return(..));
+                step_idx += 1;
+                if returning {
+                    break;
+                }
+            }
+            if step_idx > start {
+                let cursor = self.execute_pipeline(
+                    &plan.steps[start..step_idx],
+                    result_set,
+                    profile_out,
+                    txid,
+                    output,
+                    cursor_mode,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    sender.as_ref(),
+                    params,
+                )?;
+                if cursor.is_some() {
+                    return Ok(cursor);
+                }
+                continue;
+            }
+            let step = &plan.steps[step_idx];
+            step_idx += 1;
             match step {
                 ExecutionStep::Create(paths) => {
                     let mut new_result_set = ResultSet::new();
@@ -2821,24 +2850,22 @@ impl Graph {
                             i,
                             std::iter::empty::<(&str, GraphElement)>(),
                         );
-                        self.execute_query_plan(
+                        let returned = self.execute_query_plan(
                             subplan,
                             &mut sub_result_set,
                             profile_out,
                             txid as u64,
-                            output,
-                            false,
+                            &mut String::new(),
+                            true,
                             #[cfg(not(target_arch = "wasm32"))]
-                            sender.clone(),
+                            None,
                             params,
                         )?;
-                        // ⚡ Bolt: Fast-path merging subplan results into new_result_set without inner loops
+                        if let Some((rows, _, _)) = returned {
+                            sub_result_set = rows;
+                        }
                         for j in 0..sub_result_set.rows {
-                            new_result_set.push_row_from(
-                                &sub_result_set,
-                                j,
-                                std::iter::empty::<(&str, GraphElement)>(),
-                            );
+                            new_result_set.push_merged_row(result_set, i, &sub_result_set, j);
                         }
                     }
                     *result_set = new_result_set;
@@ -4258,7 +4285,10 @@ impl Graph {
     ) {
         let initial_rows = out.rows;
         self.execute_plan(plan, in_res, out, profile, 0, limit, txid, params);
+        self.bind_paths(paths, out, initial_rows);
+    }
 
+    fn bind_paths(&self, paths: &[Path], out: &mut ResultSet, initial_rows: usize) {
         for path in paths {
             if let Some(bound_var) = &path.bound_variable {
                 // ⚡ BOLT: Precompute path variable names to avoid redundant cloning and formatting per row
