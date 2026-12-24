@@ -36,6 +36,44 @@ fn fixture() -> Graph {
     graph
 }
 
+// Most paths can be rejected at the first intermediate node, before the
+// remaining two hops multiply the number of candidates.
+fn path_exclusion_fixture() -> Graph {
+    let graph = Graph::new();
+    let start = graph.get_or_add_label("Start");
+    let address = graph.get_or_add_label("Address");
+    let location = graph.get_or_add_label("Location");
+    let end = graph.get_or_add_label("End");
+    let link = graph.get_or_add_label("LINK");
+    graph.get_or_add_label("Ignore");
+    graph.get_or_add_label("POBox");
+    for _ in 0..8 {
+        let start = graph.add_node(start, HashMap::new(), 0);
+        for excluded in 0..8 {
+            let address = graph.add_node(address, HashMap::new(), 0);
+            if excluded < 6 {
+                graph
+                    .execute(&format!(
+                        "MATCH (n:Address) WHERE id(n) = {} SET n:{}",
+                        address,
+                        if excluded < 3 { "Ignore" } else { "POBox" }
+                    ))
+                    .unwrap();
+            }
+            graph.add_edge(start, address, vec![link], HashMap::new(), 0);
+            for _ in 0..8 {
+                let location = graph.add_node(location, HashMap::new(), 0);
+                graph.add_edge(address, location, vec![link], HashMap::new(), 0);
+                for _ in 0..8 {
+                    let end = graph.add_node(end, HashMap::new(), 0);
+                    graph.add_edge(location, end, vec![link], HashMap::new(), 0);
+                }
+            }
+        }
+    }
+    graph
+}
+
 fn query_workloads(c: &mut Criterion) {
     let graph = fixture();
     let cases = [
@@ -72,6 +110,18 @@ fn query_workloads(c: &mut Criterion) {
                 .unwrap()
         })
     });
+    let graph = path_exclusion_fixture();
+    for (name, query) in [
+        ("path_label_exclusions", "MATCH p=(:Start)--(:Address)--(:Location)--(:End) WHERE TRUE AND NONE(n IN nodes(p) WHERE TRUE AND n:Ignore) AND NONE(n IN nodes(p) WHERE TRUE AND n:POBox) RETURN COUNT(*) AS count"),
+        ("correlated_path_label_exclusions", "MATCH p=(s:Start)--(:Address)--(:Location)--(e:End) WHERE s <> e AND NONE(n IN nodes(p) WHERE s <> e AND TRUE AND n:Ignore) AND NONE(n IN nodes(p) WHERE s <> e AND TRUE AND n:POBox) RETURN COUNT(*) AS count"),
+    ] {
+        let result: serde_json::Value =
+            serde_json::from_str(&graph.execute(query).unwrap()).unwrap();
+        assert_eq!(result, serde_json::json!([{"count": 1024.0}]));
+        c.bench_function(name, |b| {
+            b.iter(|| graph.execute(black_box(query)).unwrap())
+        });
+    }
 }
 
 criterion_group!(benches, query_workloads);

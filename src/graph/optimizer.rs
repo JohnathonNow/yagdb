@@ -61,11 +61,14 @@ fn condition_variables(condition: &PlannedCondition) -> Option<HashSet<String>> 
 }
 
 fn conjuncts(condition: PlannedCondition, out: &mut Vec<PlannedCondition>) {
-    if let PlannedCondition::And(left, right) = condition {
-        conjuncts(*left, out);
-        conjuncts(*right, out);
-    } else {
-        out.push(condition);
+    match condition {
+        PlannedCondition::And(left, right) => {
+            conjuncts(*left, out);
+            conjuncts(*right, out);
+        }
+        // TRUE is an identity even when another conjunct is null.
+        PlannedCondition::Boolean(Expression::BooleanLiteral(true)) => {}
+        condition => out.push(condition),
     }
 }
 
@@ -74,6 +77,111 @@ fn conjunction(conditions: Vec<PlannedCondition>) -> Option<Box<PlannedCondition
         .into_iter()
         .reduce(|left, right| PlannedCondition::And(Box::new(left), Box::new(right)))
         .map(Box::new)
+}
+
+/// Only rewrite label expressions over the iterator. Properties, functions,
+/// nested scopes and arbitrary correlated predicates keep the original NONE.
+fn node_label_condition(
+    condition: &PlannedCondition,
+    iterator: &str,
+    node: &str,
+) -> Option<PlannedCondition> {
+    Some(match condition {
+        PlannedCondition::HasLabel { variable, label } if variable == iterator => {
+            PlannedCondition::HasLabel {
+                variable: node.to_string(),
+                label: label.clone(),
+            }
+        }
+        PlannedCondition::Boolean(Expression::BooleanLiteral(value)) => {
+            PlannedCondition::Boolean(Expression::BooleanLiteral(*value))
+        }
+        PlannedCondition::And(left, right) => PlannedCondition::And(
+            Box::new(node_label_condition(left, iterator, node)?),
+            Box::new(node_label_condition(right, iterator, node)?),
+        ),
+        PlannedCondition::Or(left, right) => PlannedCondition::Or(
+            Box::new(node_label_condition(left, iterator, node)?),
+            Box::new(node_label_condition(right, iterator, node)?),
+        ),
+        PlannedCondition::Not(inner) => {
+            PlannedCondition::Not(Box::new(node_label_condition(inner, iterator, node)?))
+        }
+        _ => return None,
+    })
+}
+
+fn lower_path_label_exclusions(
+    predicates: Vec<PlannedCondition>,
+    paths: &[Path],
+    bound: &HashSet<String>,
+) -> Vec<PlannedCondition> {
+    if !predicates
+        .iter()
+        .any(|condition| matches!(condition, PlannedCondition::None { .. }))
+    {
+        return predicates;
+    }
+    let lower = |condition: &PlannedCondition| -> Option<Vec<PlannedCondition>> {
+        let (iterator, args, predicate) = match condition {
+            PlannedCondition::None {
+                variable,
+                list: Expression::Function(name, args),
+                predicate,
+            } if name.eq_ignore_ascii_case("nodes") && args.len() == 1 => {
+                (variable, args, predicate)
+            }
+            _ => return None,
+        };
+        let path_name = match &args[0] {
+            Expression::Variable(name) if !bound.contains(name) => name,
+            _ => return None,
+        };
+        let mut matches = paths
+            .iter()
+            .filter(|path| path.bound_variable.as_ref() == Some(path_name));
+        let path = matches.next()?;
+        // Variable-length segments contain hidden intermediate nodes. Filtering
+        // shortestPath inputs could select a different path. Keep both residuals.
+        if matches.next().is_some()
+            || path.shortest_path
+            || path.edges.iter().any(|(rel, _)| rel.length.is_some())
+            || paths.iter().any(|path| {
+                path.start.variable.as_ref() == Some(path_name)
+                    || path.edges.iter().any(|(rel, node)| {
+                        rel.variable.as_ref() == Some(path_name)
+                            || node.variable.as_ref() == Some(path_name)
+                    })
+            })
+        {
+            return None;
+        }
+        let mut inner = Vec::new();
+        conjuncts((**predicate).clone(), &mut inner);
+        inner.retain(|part| {
+            // A pure outer conjunct is true for every surviving MATCH row.
+            // It cannot refer to the iterator, which shadows outer bindings.
+            !condition_variables(part)
+                .is_some_and(|vars| !vars.contains(iterator) && predicates.contains(part))
+        });
+        let inner = conjunction(inner)?;
+        // A fixed MATCH path is a nonempty sequence of bound nodes. NONE over
+        // their labels is equivalent to checking NOT predicate at every node.
+        std::iter::once(&path.start)
+            .chain(path.edges.iter().map(|(_, node)| node))
+            .map(|node| {
+                Some(PlannedCondition::Not(Box::new(node_label_condition(
+                    &inner,
+                    iterator,
+                    node.variable.as_deref()?,
+                )?)))
+            })
+            .collect()
+    };
+    predicates
+        .iter()
+        .flat_map(|condition| lower(condition).unwrap_or_else(|| vec![condition.clone()]))
+        .collect()
 }
 
 fn path_variables(path: &Path) -> HashSet<String> {
@@ -157,6 +265,7 @@ impl Graph {
                     if let Some(condition) = condition.take() {
                         conjuncts(*condition, &mut predicates);
                     }
+                    let mut predicates = lower_path_label_exclusions(predicates, paths, bound);
                     if paths.len() > 1 {
                         let relationships = paths
                             .iter()
@@ -245,7 +354,11 @@ impl Graph {
                             }
                         }
                         // Push pure predicates as soon as all their bindings exist.
-                        let right_available: HashSet<_> = available.union(&vars).cloned().collect();
+                        let right_available: HashSet<_> = available
+                            .union(&vars)
+                            .cloned()
+                            .chain(plan_variables(&right))
+                            .collect();
                         let mut retained = Vec::new();
                         for predicate in predicates {
                             if condition_variables(&predicate).is_some_and(|vars| {

@@ -136,6 +136,8 @@ MATCH (p:Person) WHERE p.age >= $minAge AND p.age < $maxAge RETURN p.name
 DROP INDEX ON :Identifier(type, value)
 ```
 
+On fixed-length paths, `WHERE NONE(n IN nodes(p) WHERE n:Ignore)` checks labels as each node is bound, rejecting excluded nodes before further expansion. This also supports anonymous nodes, reversed traversal, boolean combinations of iterator labels, and repeated correlation checks that are already required by the outer `WHERE` conjunction. Variable-length paths, shortest paths, checks on iterator properties, function predicates, and unproven correlations retain the complete path predicate to preserve their semantics.
+
 Compiled plans are cached and invalidated when labels or index definitions change. Derived label and adjacency caches are rebuilt after recovery/import and kept current by graph mutations. They are not stored in snapshots. Applications that modify the public node/edge storage directly should call `invalidate_caches()` afterward. Disk storage uses a bounded read-through LRU cache and shares cached records during property reads.
 
 **Profile a query:**
@@ -221,11 +223,13 @@ cargo test --features cluster
 cargo bench
 ```
 
-The `query_workloads` benchmark covers label scans, joins, range and composite seeks, grouped aggregates, top-k sorting, distinct limits, reverse path expansion, and repeated parameterized lookups:
+The `query_workloads` benchmark covers label scans, joins, range and composite seeks, grouped aggregates, top-k sorting, distinct limits, reverse path expansion, repeated parameterized lookups, and path-label exclusions with and without repeated correlations:
 
 ```bash
 cargo bench --bench query_workloads
 ```
+
+To measure path pruning alone, run `cargo bench --bench query_workloads -- path_label_exclusions`. Its fixture has eight start nodes and three hops with a fan-out of eight per hop. Six of every eight first-hop nodes are excluded by `Ignore` or `POBox`; both cases verify that 1,024 of the 4,096 complete paths survive. These are synthetic measurements, not timings against a production snapshot. `tests/path_pruning_test.rs` also compares results with residual `NONE` evaluation and asserts reductions in per-expansion candidate counts.
 
 ## WebAssembly Build
 
