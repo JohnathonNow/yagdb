@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798151288892,
+  "lastUpdate": 1798155342567,
   "repoUrl": "https://github.com/JohnathonNow/yagdb",
   "entries": {
     "Benchmark": [
@@ -29173,6 +29173,174 @@ window.BENCHMARK_DATA = {
             "name": "throughput_write_only/ops",
             "value": 700412,
             "range": "± 7048",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "john_westhoff@optum.com",
+            "name": "John Westhoff",
+            "username": "JohnathonNow"
+          },
+          "committer": {
+            "email": "john_westhoff@optum.com",
+            "name": "John Westhoff",
+            "username": "JohnathonNow"
+          },
+          "distinct": true,
+          "id": "efd97e044c9223ea48932774db53331400e83db2",
+          "message": "Updates.",
+          "timestamp": "2026-12-24T15:27:36-08:00",
+          "tree_id": "452694b4e02f6cd2ccde3f36247017f3f00340bf",
+          "url": "https://github.com/JohnathonNow/yagdb/commit/efd97e044c9223ea48932774db53331400e83db2"
+        },
+        "date": 1798155342005,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "entry",
+            "value": 28934,
+            "range": "± 159",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "get_mut_insert",
+            "value": 29725,
+            "range": "± 268",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "allocate_every_time",
+            "value": 52980,
+            "range": "± 1970",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "reuse_buffer",
+            "value": 46907,
+            "range": "± 289",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "allocate_every_time",
+            "value": 132045,
+            "range": "± 4509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "reuse_buffer",
+            "value": 99827,
+            "range": "± 895",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "allocate_every_time",
+            "value": 123079,
+            "range": "± 8897",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "reuse_buffer",
+            "value": 98234,
+            "range": "± 680",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "allocate_every_time",
+            "value": 59954,
+            "range": "± 1230",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "reuse_buffer",
+            "value": 49877,
+            "range": "± 957",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "allocate_every_time",
+            "value": 120540,
+            "range": "± 8643",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "reuse_buffer_both",
+            "value": 100772,
+            "range": "± 374",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "intersect_slow",
+            "value": 229082,
+            "range": "± 3378",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "create_node",
+            "value": 5293,
+            "range": "± 176976",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "create_relationship",
+            "value": 6947,
+            "range": "± 206813",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "match_node",
+            "value": 11490,
+            "range": "± 822",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "create_and_match",
+            "value": 14892,
+            "range": "± 93665",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "match_relationship",
+            "value": 18268,
+            "range": "± 371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "match_complex_path",
+            "value": 27334,
+            "range": "± 505",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput_read_heavy/ops",
+            "value": 531900,
+            "range": "± 9649",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput_write_heavy/ops",
+            "value": 870915,
+            "range": "± 7834",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput_balanced/ops",
+            "value": 770525,
+            "range": "± 7506",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput_read_only/ops",
+            "value": 537718,
+            "range": "± 5239",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput_write_only/ops",
+            "value": 700819,
+            "range": "± 10038",
             "unit": "ns/iter"
           }
         ]
