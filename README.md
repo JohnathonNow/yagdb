@@ -105,6 +105,29 @@ curl -X POST -H "Content-Type: text/plain" -d "MATCH (a:User)-[r:KNOWS]->(b:User
 curl -X POST -H "Content-Type: text/plain" -d "CREATE INDEX ON :User(name)" http://127.0.0.1:3000/query
 ```
 
+**Stream query results:**
+
+```bash
+curl -N -X POST -H "Content-Type: text/plain" \
+  -d "MATCH (a:User), (b:User) WHERE a.name = b.name RETURN a.name, b.name LIMIT 5" \
+  http://127.0.0.1:3000/query_stream
+```
+
+Matching, cross products, filters, plain projections, and `UNWIND` pass rows incrementally between clauses. `SKIP` and `LIMIT` apply as qualifying rows arrive; a satisfied limit or disconnected stream stops upstream work. Node scans cache compact candidate IDs, and property joins retain a hash table of their build input.
+
+`/query_stream` delivers rows as server-sent events through a bounded buffer. `/query` and the embedded `execute` API still build the final JSON response string, and cursors retain their final result rows. Aggregates retain accumulator state per group; `COLLECT` and `UNIQUE` also retain their returned values. `DISTINCT` emits new values as they arrive and can stop at a limit. `ORDER BY` with a limit keeps the best `SKIP + LIMIT` rows in a bounded heap. Sorting without a limit, `CALL`, writes, and large final results still need corresponding memory.
+
+Label scans use a reusable label membership directory. Equality joins, local filters, and selective path anchors are planned before execution; parameterized lookups can probe existing indexes for each incoming row. B-tree indexes support range predicates, and composite indexes support equality lookups:
+
+```cypher
+CREATE HASH INDEX ON :Identifier(type, value)
+CREATE BTREE INDEX ON :Person(age)
+MATCH (p:Person) WHERE p.age >= $minAge AND p.age < $maxAge RETURN p.name
+DROP INDEX ON :Identifier(type, value)
+```
+
+Compiled plans are cached and invalidated when labels or index definitions change. Derived label and adjacency caches are rebuilt after recovery/import and kept current by graph mutations. They are not stored in snapshots. Applications that modify the public node/edge storage directly should call `invalidate_caches()` afterward. Disk storage uses a bounded read-through LRU cache and shares cached records during property reads.
+
 **Profile a query:**
 
 ```bash
@@ -186,6 +209,12 @@ cargo test --features cluster
 
 ```bash
 cargo bench
+```
+
+The `query_workloads` benchmark covers label scans, joins, range and composite seeks, grouped aggregates, top-k sorting, distinct limits, reverse path expansion, and repeated parameterized lookups:
+
+```bash
+cargo bench --bench query_workloads
 ```
 
 ## WebAssembly Build

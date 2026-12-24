@@ -105,21 +105,17 @@ impl Graph {
                 GraphElement::Node(id) => *id,
                 _ => unreachable!(),
             };
-            let mut edges = match self
+            let matches = self
                 .nodes
                 .with_item(target_id, |node| {
                     self.node_matches(node, target_pattern, target_label, txid)
-                        .then(|| node.edges.clone())
                 })
-                .flatten()
-            {
-                Some(edges) => edges,
-                None => continue,
-            };
-            // add_edge records self-loops at both endpoints, which are the
-            // same node. A relationship still contributes only one match.
-            edges.dedup();
-            for edge_id in edges {
+                .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+            let edges = self.adjacency(target_id, true, rel_label);
+            for &edge_id in edges.iter() {
                 #[cfg(not(target_arch = "wasm32"))]
                 if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Some(Err("Query cancelled".to_string()));

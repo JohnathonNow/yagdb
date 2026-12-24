@@ -799,7 +799,11 @@ fn create_index_clause(input: &str) -> IResult<&str, Clause> {
     let (input, _) = ws(alt((tag("INDEX ON"), tag("index on"))))(input)?;
 
     let (input, label) = preceded(ws(char(':')), ws(identifier))(input)?;
-    let (input, property) = delimited(ws(char('(')), ws(identifier), ws(char(')')))(input)?;
+    let (input, property) = delimited(
+        ws(char('(')),
+        separated_list1(ws(char(',')), ws(identifier)),
+        ws(char(')')),
+    )(input)?;
 
     let index_type = match index_type_opt {
         Some(s) if s.eq_ignore_ascii_case("BTREE") => crate::graph::IndexType::BTree,
@@ -810,7 +814,7 @@ fn create_index_clause(input: &str) -> IResult<&str, Clause> {
         input,
         Clause::CreateIndex {
             label: label.to_string(),
-            property: property.to_string(),
+            property: property.join(","),
             index_type,
         },
     ))
@@ -822,13 +826,17 @@ fn drop_index_clause(input: &str) -> IResult<&str, Clause> {
     let (input, _) = ws(alt((tag("ON"), tag("on"))))(input)?;
 
     let (input, label) = preceded(ws(char(':')), ws(identifier))(input)?;
-    let (input, property) = delimited(ws(char('(')), ws(identifier), ws(char(')')))(input)?;
+    let (input, property) = delimited(
+        ws(char('(')),
+        separated_list1(ws(char(',')), ws(identifier)),
+        ws(char(')')),
+    )(input)?;
 
     Ok((
         input,
         Clause::DropIndex {
             label: label.to_string(),
-            property: property.to_string(),
+            property: property.join(","),
         },
     ))
 }

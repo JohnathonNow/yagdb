@@ -144,6 +144,7 @@ impl Graph {
         labels_csv: &str,
         indices_csv: &str,
     ) -> Result<(), String> {
+        self.invalidate_caches();
         self.nodes.clear_items();
         self.edges.clear_items();
         self.labels.write().clear();

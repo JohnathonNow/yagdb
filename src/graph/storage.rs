@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Seek;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 pub enum ItemStorage<T: Serialize + serde::de::DeserializeOwned + Clone> {
     Memory(parking_lot::RwLock<Vec<parking_lot::RwLock<T>>>),
@@ -26,7 +28,15 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> Serialize for ItemStora
                 serde::ser::SerializeSeq::end(seq)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ItemStorage::Disk(disk) => disk.read().to_vec().serialize(serializer),
+            ItemStorage::Disk(disk) => {
+                let disk = disk.read();
+                let mut seq = serializer.serialize_seq(Some(disk.len()))?;
+                for id in 0..disk.len() {
+                    let item = disk.get_arc(id).unwrap();
+                    serde::ser::SerializeSeq::serialize_element(&mut seq, &*item)?;
+                }
+                serde::ser::SerializeSeq::end(seq)
+            }
         }
     }
 }
@@ -45,8 +55,8 @@ impl<'de, T: Serialize + serde::de::DeserializeOwned + Clone> Deserialize<'de> f
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DiskStorage<T: Serialize + serde::de::DeserializeOwned + Clone> {
     pub file: parking_lot::RwLock<File>,
-    pub cache: parking_lot::RwLock<HashMap<usize, T>>,
-    pub access_tracker: parking_lot::RwLock<Vec<usize>>,
+    pub cache: parking_lot::RwLock<HashMap<usize, Arc<T>>>,
+    pub access_tracker: parking_lot::RwLock<lru::LruCache<usize, ()>>,
     pub offsets: parking_lot::RwLock<Vec<u64>>,
     pub capacity: usize,
 }
@@ -65,6 +75,15 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> DiskStorage<T> {
     }
 
     pub fn get(&self, index: usize) -> Option<T> {
+        self.get_arc(index).map(|item| (*item).clone())
+    }
+
+    fn get_arc(&self, index: usize) -> Option<Arc<T>> {
+        let hit = self.cache.read().get(&index).cloned();
+        if let Some(hit) = hit {
+            self.access_tracker.write().get(&index);
+            return Some(hit);
+        }
         let offsets = self.offsets.read();
         if index >= offsets.len() {
             return None;
@@ -72,14 +91,34 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> DiskStorage<T> {
         let offset = offsets[index];
         drop(offsets);
 
-        let mut cache = self.cache.write();
-        if !cache.contains_key(&index) {
+        let item = {
             let mut file = self.file.write();
             file.seek(std::io::SeekFrom::Start(offset)).unwrap();
             let item: T = bincode::deserialize_from(&mut *file).unwrap();
-            return Some(item);
+            Arc::new(item)
+        };
+        self.cache_item(index, item.clone());
+        Some(item)
+    }
+
+    fn cache_item(&self, index: usize, item: Arc<T>) {
+        if self.capacity == 0 {
+            return;
         }
-        cache.get(&index).cloned()
+        let mut cache = self.cache.write();
+        let mut order = self.access_tracker.write();
+        if !cache.contains_key(&index) {
+            while cache.len() >= self.capacity {
+                if let Some((old, _)) = order.pop_lru() {
+                    cache.remove(&old);
+                } else {
+                    cache.clear();
+                    break;
+                }
+            }
+        }
+        order.put(index, ());
+        cache.insert(index, item);
     }
 
     pub fn push(&mut self, item: T) {
@@ -90,7 +129,7 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> DiskStorage<T> {
         bincode::serialize_into(&mut *file, &item).unwrap();
         file.sync_data().unwrap();
         offsets.push(offset);
-        self.cache.write().insert(index, item);
+        self.cache_item(index, Arc::new(item));
     }
 
     pub fn update(&mut self, index: usize, item: T) {
@@ -103,7 +142,7 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> DiskStorage<T> {
         bincode::serialize_into(&mut *file, &item).unwrap();
         file.sync_data().unwrap();
         offsets[index] = offset;
-        self.cache.write().insert(index, item);
+        self.cache_item(index, Arc::new(item));
     }
 
     pub fn len(&self) -> usize {
@@ -130,7 +169,7 @@ impl<T: Serialize + serde::de::DeserializeOwned + Clone> ItemStorage<T> {
         match self {
             ItemStorage::Memory(vec) => vec.read().get(index).map(|l| f(&*l.read())),
             #[cfg(not(target_arch = "wasm32"))]
-            ItemStorage::Disk(disk) => disk.read().get(index).map(|item| f(&item)),
+            ItemStorage::Disk(disk) => disk.read().get_arc(index).map(|item| f(&item)),
         }
     }
 

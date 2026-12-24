@@ -1,14 +1,18 @@
 //! Row-at-a-time execution between materializing operations. Visitors return
 //! Break when a downstream limit or disconnected consumer stops the producer.
+use super::bound::{BoundCondition, BoundProjection};
 use super::join::hash_key_value;
-use super::{Graph, GraphElement, IndexMap, ResultSet};
+use super::reduce::ProjectionState;
+use super::{Graph, GraphElement, ResultSet};
 use crate::parser::{CompareOp, Expression, NodePattern, ProjectionItem, RelPattern};
 use crate::planner::{ExecutionStep, PlanNode};
 use crate::property::PropertyValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) type VisitResult = Result<ControlFlow<()>, String>;
 pub(super) type RowVisitor<'a> = dyn FnMut(&ResultSet) -> VisitResult + 'a;
@@ -17,10 +21,16 @@ type PropertyTable = HashMap<Vec<PropertyValue>, Vec<usize>>;
 pub(super) fn can_pipeline(step: &ExecutionStep) -> bool {
     match step {
         ExecutionStep::Match(_, Some(_), ..) | ExecutionStep::Unwind(_) => true,
-        ExecutionStep::With(false, items, None, ..)
-        | ExecutionStep::Return(false, items, None, ..) => items
-            .iter()
-            .all(|item| !matches!(item, ProjectionItem::Aggregate { .. })),
+        ExecutionStep::With(distinct, items, Some(_), _, None)
+        | ExecutionStep::Return(distinct, items, Some(_), _, None)
+            if !distinct
+                && !items
+                    .iter()
+                    .any(|item| matches!(item, ProjectionItem::Aggregate { .. })) =>
+        {
+            false
+        }
+        ExecutionStep::With(..) | ExecutionStep::Return(..) => true,
         _ => false,
     }
 }
@@ -30,6 +40,7 @@ struct Lookup {
     ids: Vec<usize>,
     scanned: usize,
     complete: bool,
+    visits: usize,
 }
 
 #[derive(Default)]
@@ -54,11 +65,73 @@ struct Pipeline<'a> {
     property_tables: RefCell<HashMap<usize, Rc<PropertyTable>>>,
     windows: RefCell<Vec<Window>>,
     stats: RefCell<HashMap<usize, OperatorStats>>,
+    profiling: bool,
+    candidates: RefCell<HashMap<usize, Arc<Vec<usize>>>>,
+    projections: RefCell<HashMap<usize, ProjectionState>>,
+    bound_conditions: RefCell<HashMap<usize, Rc<BoundCondition>>>,
+    bound_projections: RefCell<HashMap<usize, Rc<BoundProjection>>>,
+    resolved_nodes: RefCell<HashMap<usize, Option<Option<usize>>>>,
+    resolved_rels: RefCell<HashMap<usize, Option<Option<usize>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Graph {
+    pub(super) fn collect_plan(
+        &self,
+        plan: &PlanNode,
+        input: &ResultSet,
+        output: &mut ResultSet,
+        profile: &mut Option<String>,
+        limit: Option<usize>,
+        txid: u64,
+        params: &HashMap<String, GraphElement>,
+    ) -> Result<(), String> {
+        let pipeline = Pipeline {
+            graph: self,
+            txid,
+            params,
+            lookups: RefCell::new(HashMap::new()),
+            property_tables: RefCell::new(HashMap::new()),
+            windows: RefCell::new(Vec::new()),
+            stats: RefCell::new(HashMap::new()),
+            profiling: profile.is_some(),
+            candidates: RefCell::new(HashMap::new()),
+            projections: RefCell::new(HashMap::new()),
+            bound_conditions: RefCell::new(HashMap::new()),
+            bound_projections: RefCell::new(HashMap::new()),
+            resolved_nodes: RefCell::new(HashMap::new()),
+            resolved_rels: RefCell::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            cancel: self.cancel_flag.read().clone(),
+        };
+        let mut row = ResultSet::new();
+        for index in 0..input.rows {
+            if limit.is_some_and(|limit| output.rows >= limit) {
+                break;
+            }
+            row.clear();
+            row.push_row_from(input, index, std::iter::empty::<(&str, GraphElement)>());
+            if pipeline
+                .visit_plan(plan, &row, &mut |row| {
+                    output.push_row_from(row, 0, std::iter::empty::<(&str, GraphElement)>());
+                    Ok(if limit.is_some_and(|limit| output.rows >= limit) {
+                        Break(())
+                    } else {
+                        Continue(())
+                    })
+                })?
+                .is_break()
+            {
+                break;
+            }
+        }
+        if let Some(profile) = profile {
+            pipeline.write_profile(plan, 0, profile);
+        }
+        pipeline.check_cancelled()
+    }
+
     pub(super) fn execute_pipeline(
         &self,
         steps: &[ExecutionStep],
@@ -96,6 +169,13 @@ impl Graph {
                     .collect(),
             ),
             stats: RefCell::new(HashMap::new()),
+            profiling: profile.is_some(),
+            candidates: RefCell::new(HashMap::new()),
+            projections: RefCell::new(HashMap::new()),
+            bound_conditions: RefCell::new(HashMap::new()),
+            bound_projections: RefCell::new(HashMap::new()),
+            resolved_nodes: RefCell::new(HashMap::new()),
+            resolved_rels: RefCell::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             cancel: self.cancel_flag.read().clone(),
         };
@@ -160,6 +240,7 @@ impl Graph {
                 }
             }
         }
+        pipeline.flush(steps, &mut sink)?;
         pipeline.check_cancelled()?;
         if emitted {
             output.push_str("\n]");
@@ -168,6 +249,33 @@ impl Graph {
             for step in steps {
                 if let ExecutionStep::Match(_, Some(plan), ..) = step {
                     pipeline.write_profile(plan, 0, profile);
+                }
+            }
+            for (index, step) in steps.iter().enumerate() {
+                if let ExecutionStep::With(distinct, items, order, _, limit)
+                | ExecutionStep::Return(distinct, items, order, _, limit) = step
+                {
+                    if let Some(state) = pipeline.projections.borrow().get(&index) {
+                        if items
+                            .iter()
+                            .any(|item| matches!(item, ProjectionItem::Aggregate { .. }))
+                        {
+                            profile.push_str(&format!(
+                                "Aggregate ({} groups retained)\n",
+                                state.groups_retained
+                            ));
+                        }
+                        if order.is_some() {
+                            profile.push_str(&format!(
+                                "{} ({} rows retained)\n",
+                                if limit.is_some() { "TopK" } else { "Sort" },
+                                state.retained
+                            ));
+                        }
+                        if *distinct {
+                            profile.push_str("Distinct\n");
+                        }
+                    }
                 }
             }
         }
@@ -183,6 +291,208 @@ impl Graph {
 }
 
 impl Pipeline<'_> {
+    fn matches(&self, condition: &crate::planner::PlannedCondition, row: &ResultSet) -> bool {
+        let id = condition as *const _ as usize;
+        let bound = self
+            .bound_conditions
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| Rc::new(BoundCondition::new(condition, row)))
+            .clone();
+        bound.matches(self.graph, row, self.txid, self.params)
+    }
+
+    fn node_label(&self, pattern: &NodePattern) -> Option<Option<usize>> {
+        *self
+            .resolved_nodes
+            .borrow_mut()
+            .entry(pattern as *const _ as usize)
+            .or_insert_with(|| self.graph.resolve_node_label(pattern))
+    }
+
+    fn rel_label(&self, pattern: &RelPattern) -> Option<Option<usize>> {
+        *self
+            .resolved_rels
+            .borrow_mut()
+            .entry(pattern as *const _ as usize)
+            .or_insert_with(|| self.graph.resolve_rel_label(pattern))
+    }
+
+    fn forward(
+        &self,
+        steps: &[ExecutionStep],
+        index: usize,
+        row: &ResultSet,
+        sink: &mut RowVisitor<'_>,
+    ) -> VisitResult {
+        {
+            let mut windows = self.windows.borrow_mut();
+            let window = &mut windows[index];
+            if window.remaining == Some(0) {
+                return Ok(Break(()));
+            }
+            if window.skip > 0 {
+                window.skip -= 1;
+                return Ok(Continue(()));
+            }
+            if let Some(remaining) = &mut window.remaining {
+                *remaining -= 1;
+            }
+        }
+        let flow = self.visit_steps(steps, index + 1, row, sink)?;
+        Ok(if self.windows.borrow()[index].remaining == Some(0) {
+            Break(())
+        } else {
+            flow
+        })
+    }
+
+    fn flush(&self, steps: &[ExecutionStep], sink: &mut RowVisitor<'_>) -> Result<(), String> {
+        for (index, step) in steps.iter().enumerate() {
+            if let ExecutionStep::With(distinct, items, order, skip, limit)
+            | ExecutionStep::Return(distinct, items, order, skip, limit) = step
+            {
+                let aggregate = items
+                    .iter()
+                    .any(|item| matches!(item, ProjectionItem::Aggregate { .. }));
+                if !aggregate && order.is_none() {
+                    continue;
+                }
+                self.check_cancelled()?;
+                let output = self
+                    .projections
+                    .borrow_mut()
+                    .entry(index)
+                    .or_insert_with(|| ProjectionState::new(order.as_deref(), *skip, *limit))
+                    .finish(
+                        self.graph,
+                        items,
+                        aggregate,
+                        *distinct,
+                        order.as_deref(),
+                        self.params,
+                    );
+                for row in output {
+                    if self.forward(steps, index, &row, sink)?.is_break() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn estimate(&self, plan: &PlanNode, input: &ResultSet) -> usize {
+        match plan {
+            PlanNode::FullNodeScan { .. } => self.graph.nodes.len_items(),
+            PlanNode::NodeLabelLookup { label, pattern }
+            | PlanNode::NodeIndexLookup { label, pattern, .. }
+            | PlanNode::NodeIndexSeek { label, pattern, .. } => {
+                if pattern
+                    .variable
+                    .as_ref()
+                    .is_some_and(|variable| input.get(0, variable).is_some())
+                {
+                    return 1;
+                }
+                self.graph
+                    .labels
+                    .read()
+                    .get(label)
+                    .copied()
+                    .map(|label| self.graph.label_members(label).len())
+                    .unwrap_or(0)
+            }
+            PlanNode::Filter { source, .. } => self.estimate(source, input) / 4 + 1,
+            PlanNode::PathExpand { source, .. }
+            | PlanNode::ReverseExpand { source, .. }
+            | PlanNode::ShortestPath { source, .. } => self.estimate(source, input).saturating_mul(
+                self.graph.edges.len_items() / self.graph.nodes.len_items().max(1) + 1,
+            ),
+            _ => self.graph.nodes.len_items(),
+        }
+    }
+
+    fn visit_property_product(
+        &self,
+        left: &PlanNode,
+        right: &PlanNode,
+        keys: &[(Expression, Expression)],
+        input: &ResultSet,
+        emit: &mut RowVisitor<'_>,
+    ) -> VisitResult {
+        let build_left = self.estimate(left, input) <= self.estimate(right, input);
+        let (build_plan, probe_plan) = if build_left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut build = ResultSet::new();
+        let mut table: HashMap<Vec<PropertyValue>, Vec<usize>> = HashMap::new();
+        let make_key = |row: &ResultSet, left: bool| {
+            keys.iter()
+                .map(|(a, b)| {
+                    hash_key_value(self.graph.evaluate_expression(
+                        if left { a } else { b },
+                        row,
+                        0,
+                        self.params,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let _ = self.visit_plan(build_plan, input, &mut |row| {
+            if let Some(key) = make_key(row, build_left) {
+                table.entry(key).or_default().push(build.rows);
+                build.push_row_from(row, 0, std::iter::empty::<(&str, GraphElement)>());
+            }
+            Ok(Continue(()))
+        })?;
+        if build.is_empty() {
+            return Ok(Continue(()));
+        }
+        let mut build_row = ResultSet::new();
+        let mut merged = ResultSet::new();
+        self.visit_plan(probe_plan, input, &mut |probe| {
+            if let Some(rows) = make_key(probe, !build_left)
+                .as_ref()
+                .and_then(|key| table.get(key))
+            {
+                for &index in rows {
+                    self.check_cancelled()?;
+                    build_row.clear();
+                    build_row.push_row_from(
+                        &build,
+                        index,
+                        std::iter::empty::<(&str, GraphElement)>(),
+                    );
+                    let (a, b) = if build_left {
+                        (&build_row, probe)
+                    } else {
+                        (probe, &build_row)
+                    };
+                    if compatible(a, b)
+                        && keys.iter().all(|(left, right)| {
+                            self.graph
+                                .evaluate_expression(left, a, 0, self.params)
+                                .compare(
+                                    &self.graph.evaluate_expression(right, b, 0, self.params),
+                                    &CompareOp::Eq,
+                                )
+                        })
+                    {
+                        merged.clear();
+                        merged.push_merged_row(a, 0, b, 0);
+                        if emit(&merged)?.is_break() {
+                            return Ok(Break(()));
+                        }
+                    }
+                }
+            }
+            Ok(Continue(()))
+        })
+    }
+
     fn check_cancelled(&self) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -205,25 +515,7 @@ impl Pipeline<'_> {
         if self.windows.borrow()[index].remaining == Some(0) {
             return Ok(Break(()));
         }
-        let mut next = |row: &ResultSet| {
-            {
-                let mut windows = self.windows.borrow_mut();
-                let window = &mut windows[index];
-                if window.skip > 0 {
-                    window.skip -= 1;
-                    return Ok(Continue(()));
-                }
-                if let Some(remaining) = &mut window.remaining {
-                    *remaining -= 1;
-                }
-            }
-            let flow = self.visit_steps(steps, index + 1, row, sink)?;
-            Ok(if self.windows.borrow()[index].remaining == Some(0) {
-                Break(())
-            } else {
-                flow
-            })
-        };
+        let mut next = |row: &ResultSet| self.forward(steps, index, row, sink);
         match &steps[index] {
             ExecutionStep::Match(optional, Some(plan), paths, condition, ..) => {
                 let mut found = false;
@@ -236,15 +528,10 @@ impl Pipeline<'_> {
                     } else {
                         candidate
                     };
-                    if condition.as_ref().is_some_and(|condition| {
-                        !self.graph.evaluate_condition(
-                            condition,
-                            candidate,
-                            0,
-                            self.txid,
-                            self.params,
-                        )
-                    }) {
+                    if condition
+                        .as_ref()
+                        .is_some_and(|condition| !self.matches(condition, candidate))
+                    {
                         return Ok(Continue(()));
                     }
                     found = true;
@@ -277,8 +564,58 @@ impl Pipeline<'_> {
                     Ok(Continue(()))
                 }
             }
-            ExecutionStep::With(_, items, _, ..) | ExecutionStep::Return(_, items, _, ..) => {
-                next(&self.project(items, row))
+            ExecutionStep::With(distinct, items, order, skip, limit)
+            | ExecutionStep::Return(distinct, items, order, skip, limit) => {
+                let prepared = self
+                    .bound_projections
+                    .borrow_mut()
+                    .entry(index)
+                    .or_insert_with(|| Rc::new(BoundProjection::new(items, row)))
+                    .clone();
+                let aggregate = items
+                    .iter()
+                    .any(|item| matches!(item, ProjectionItem::Aggregate { .. }));
+                if aggregate {
+                    let fields = prepared.project(self.graph, row, self.params);
+                    self.projections
+                        .borrow_mut()
+                        .entry(index)
+                        .or_insert_with(|| ProjectionState::new(order.as_deref(), *skip, *limit))
+                        .accumulate(self.graph, items, row, &fields, self.params);
+                    prepared.recycle(fields);
+                    Ok(Continue(()))
+                } else {
+                    let projected = prepared.project(self.graph, row, self.params);
+                    if *distinct || order.is_some() {
+                        let ready = self
+                            .projections
+                            .borrow_mut()
+                            .entry(index)
+                            .or_insert_with(|| {
+                                ProjectionState::new(order.as_deref(), *skip, *limit)
+                            })
+                            .accept(
+                                self.graph,
+                                projected,
+                                row,
+                                items,
+                                *distinct,
+                                order.as_deref(),
+                                self.params,
+                            );
+                        if let Some(ready) = ready {
+                            let flow = next(&ready);
+                            prepared.recycle(ready);
+                            flow
+                        } else {
+                            Ok(Continue(()))
+                        }
+                    } else {
+                        let flow = next(&projected);
+                        prepared.recycle(projected);
+                        flow
+                    }
+                }
             }
             ExecutionStep::Unwind(items) => {
                 let mut expanded = ResultSet::new();
@@ -327,84 +664,6 @@ impl Pipeline<'_> {
         }
     }
 
-    fn project(&self, items: &[ProjectionItem], input: &ResultSet) -> ResultSet {
-        if matches!(items, [ProjectionItem::Star]) {
-            let mut projected = input.clone();
-            projected
-                .columns
-                .retain(|key, _| !key.starts_with("_anon_"));
-            return projected;
-        }
-        let mut bindings = Vec::with_capacity(items.len());
-        for item in items {
-            let (key, value) = match item {
-                ProjectionItem::Variable(variable) => (
-                    variable.clone(),
-                    input
-                        .get(0, variable)
-                        .cloned()
-                        .unwrap_or(GraphElement::Null),
-                ),
-                ProjectionItem::AliasedVariable(variable, alias) => (
-                    alias.clone(),
-                    input
-                        .get(0, variable)
-                        .cloned()
-                        .unwrap_or(GraphElement::Null),
-                ),
-                ProjectionItem::Property(variable, property) => (
-                    format!("{}.{}", variable, property),
-                    self.graph
-                        .get_property_as_element(input, 0, variable, property)
-                        .unwrap_or(GraphElement::Null),
-                ),
-                ProjectionItem::AliasedProperty(variable, property, alias) => (
-                    alias.clone(),
-                    self.graph
-                        .get_property_as_element(input, 0, variable, property)
-                        .unwrap_or(GraphElement::Null),
-                ),
-                ProjectionItem::Function { func, args, alias } => {
-                    let args: Vec<_> = args
-                        .iter()
-                        .map(|arg| {
-                            self.graph
-                                .evaluate_expression_to_element(arg, input, 0, self.params)
-                        })
-                        .collect();
-                    let function = self
-                        .graph
-                        .functions
-                        .read()
-                        .get(&func.to_lowercase())
-                        .cloned();
-                    let value = if let Some(function) = function {
-                        function(&args).unwrap_or(GraphElement::Null)
-                    } else if func.eq_ignore_ascii_case("rand") {
-                        GraphElement::Number(rand::random::<f64>())
-                    } else {
-                        GraphElement::Null
-                    };
-                    (
-                        alias.clone().unwrap_or_else(|| format!("{}()", func)),
-                        value,
-                    )
-                }
-                ProjectionItem::Expression { expr, alias } => (
-                    alias.clone().unwrap_or_else(|| "expr".to_string()),
-                    self.graph
-                        .evaluate_expression_to_element(expr, input, 0, self.params),
-                ),
-                ProjectionItem::Star => continue,
-                ProjectionItem::Aggregate { .. } => unreachable!(),
-            };
-            bindings.push((key, value));
-        }
-        let mut projected = ResultSet::new();
-        projected.push_row_from(&ResultSet::new(), 0, bindings);
-        projected
-    }
-
     fn visit_plan(
         &self,
         plan: &PlanNode,
@@ -413,17 +672,116 @@ impl Pipeline<'_> {
     ) -> VisitResult {
         self.check_cancelled()?;
         let id = plan as *const PlanNode as usize;
-        self.stats.borrow_mut().entry(id).or_default();
+        if self.profiling {
+            self.stats.borrow_mut().entry(id).or_default();
+        }
         let mut counted = |row: &ResultSet| {
-            self.stats.borrow_mut().get_mut(&id).unwrap().rows += 1;
+            if self.profiling {
+                self.stats.borrow_mut().get_mut(&id).unwrap().rows += 1;
+            }
             emit(row)
         };
         match plan {
+            PlanNode::Filter { source, condition } => self.visit_plan(source, input, &mut |row| {
+                if self.matches(condition, row) {
+                    counted(row)
+                } else {
+                    Ok(Continue(()))
+                }
+            }),
+            PlanNode::Apply { left, right } => self.visit_plan(left, input, &mut |row| {
+                self.visit_plan(right, row, &mut counted)
+            }),
+            PlanNode::PropertyJoin { left, right, keys } => {
+                self.visit_property_product(left, right, keys, input, &mut counted)
+            }
+            PlanNode::NodeIndexSeek {
+                label,
+                pattern,
+                seek,
+            } => {
+                if let Some(bound) = pattern
+                    .variable
+                    .as_ref()
+                    .and_then(|var| input.columns.get(var).and_then(|values| values.first()))
+                {
+                    if let GraphElement::Node(node) = bound {
+                        if self.lookup_matches(plan, pattern, *node) {
+                            return counted(input);
+                        }
+                    }
+                    return Ok(Continue(()));
+                }
+                let value = |expr: &Expression| {
+                    self.graph
+                        .evaluate_expression_to_element(expr, input, 0, self.params)
+                        .to_property_value()
+                };
+                let values = match seek
+                    .equalities
+                    .iter()
+                    .map(value)
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(values) => values,
+                    None => return Ok(Continue(())),
+                };
+                let make_bound =
+                    |bound: &Option<(Expression, bool)>| -> Option<Bound<PropertyValue>> {
+                        Some(match bound {
+                            Some((expr, true)) => Bound::Included(value(expr)?),
+                            Some((expr, false)) => Bound::Excluded(value(expr)?),
+                            None => Bound::Unbounded,
+                        })
+                    };
+                let (lower, mut upper) = match (make_bound(&seek.lower), make_bound(&seek.upper)) {
+                    (Some(low), Some(high)) => (low, high),
+                    _ => return Ok(Continue(())),
+                };
+                if let (
+                    Bound::Included(a) | Bound::Excluded(a),
+                    Bound::Included(b) | Bound::Excluded(b),
+                ) = (&lower, &upper)
+                {
+                    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                        upper = Bound::Unbounded;
+                    }
+                }
+                let range =
+                    (seek.lower.is_some() || seek.upper.is_some()).then_some((&lower, &upper));
+                let ids =
+                    self.graph
+                        .index_candidates(label, &seek.property, &values, range, seek.strict);
+                let mut row = ResultSet::new();
+                for node in ids {
+                    self.check_cancelled()?;
+                    if !self.lookup_matches(plan, pattern, node) {
+                        continue;
+                    }
+                    row.clear();
+                    row.push_row_from(
+                        input,
+                        0,
+                        pattern
+                            .variable
+                            .iter()
+                            .map(|variable| (variable.as_str(), GraphElement::Node(node))),
+                    );
+                    if counted(&row)?.is_break() {
+                        return Ok(Break(()));
+                    }
+                }
+                Ok(Continue(()))
+            }
             PlanNode::FullNodeScan { pattern }
             | PlanNode::NodeLabelLookup { pattern, .. }
             | PlanNode::NodeIndexLookup { pattern, .. } => {
                 let mut row = ResultSet::new();
-                if let Some(bound) = pattern.variable.as_ref().and_then(|var| input.get(0, var)) {
+                if let Some(bound) = pattern
+                    .variable
+                    .as_ref()
+                    .and_then(|var| input.columns.get(var).and_then(|values| values.first()))
+                {
                     if let GraphElement::Node(node) = bound {
                         if self.lookup_matches(plan, pattern, *node) {
                             return counted(input);
@@ -432,6 +790,17 @@ impl Pipeline<'_> {
                     return Ok(Continue(()));
                 }
                 let mut position = 0;
+                {
+                    let mut lookups = self.lookups.borrow_mut();
+                    let lookup = lookups.entry(id).or_default();
+                    lookup.visits += 1;
+                    // Single-pass scans borrow the persistent candidate IDs.
+                    // Cache filtered IDs only if a nested loop revisits a scan.
+                    if lookup.visits == 2 {
+                        lookup.scanned = 0;
+                        lookup.complete = false;
+                    }
+                }
                 while let Some(node) = self.lookup_next(plan, pattern, position)? {
                     position += 1;
                     row.clear();
@@ -527,6 +896,40 @@ impl Pipeline<'_> {
                 input,
                 &mut counted,
             ),
+            PlanNode::ReverseExpand {
+                source,
+                source_node_pattern,
+                rel_pattern,
+                target_node_pattern,
+            } => {
+                if self.profiling
+                    && source_node_pattern
+                        .variable
+                        .as_ref()
+                        .is_some_and(|variable| input.get(0, variable).is_some())
+                {
+                    self.stats.borrow_mut().get_mut(&id).unwrap().bound_target = true;
+                }
+                self.visit_plan(source, input, &mut |row| {
+                    if let Some(GraphElement::Node(node)) = source_node_pattern
+                        .variable
+                        .as_ref()
+                        .and_then(|variable| row.get(0, variable))
+                    {
+                        self.visit_hops(
+                            rel_pattern,
+                            target_node_pattern,
+                            *node,
+                            row,
+                            &mut Vec::new(),
+                            true,
+                            &mut counted,
+                        )
+                    } else {
+                        Ok(Continue(()))
+                    }
+                })
+            }
             PlanNode::Union { left, right } => {
                 if self.visit_plan(left, input, &mut counted)?.is_break() {
                     return Ok(Break(()));
@@ -562,7 +965,7 @@ impl Pipeline<'_> {
     }
 
     fn lookup_matches(&self, plan: &PlanNode, pattern: &NodePattern, id: usize) -> bool {
-        let label = match self.graph.resolve_node_label(pattern) {
+        let label = match self.node_label(pattern) {
             Some(label) => label,
             None => return false,
         };
@@ -587,6 +990,39 @@ impl Pipeline<'_> {
         position: usize,
     ) -> Result<Option<usize>, String> {
         let id = plan as *const PlanNode as usize;
+        let cached = self.candidates.borrow().get(&id).cloned();
+        let candidates = if let Some(cached) = cached {
+            Some(cached)
+        } else {
+            let ids = match plan {
+                PlanNode::NodeLabelLookup { label, .. } => Some(
+                    self.graph
+                        .labels
+                        .read()
+                        .get(label)
+                        .copied()
+                        .map(|label| self.graph.label_members(label))
+                        .unwrap_or_default(),
+                ),
+                PlanNode::NodeIndexLookup {
+                    label,
+                    property,
+                    value,
+                    ..
+                } => Some(Arc::new(self.graph.index_candidates(
+                    label,
+                    property,
+                    &[value.clone()],
+                    None,
+                    pattern.properties.contains_key(property),
+                ))),
+                _ => None,
+            };
+            if let Some(ids) = &ids {
+                self.candidates.borrow_mut().insert(id, ids.clone());
+            }
+            ids
+        };
         loop {
             self.check_cancelled()?;
             let scanned = {
@@ -602,34 +1038,19 @@ impl Pipeline<'_> {
                 lookup.scanned += 1;
                 scanned
             };
-            let candidate = match plan {
-                PlanNode::NodeIndexLookup {
-                    label,
-                    property,
-                    value,
-                    ..
-                } => self.graph.labels.read().get(label).and_then(|label| {
-                    self.graph.indices.read().get(label).and_then(|indices| {
-                        indices
-                            .get(property)
-                            .and_then(|index| match index {
-                                IndexMap::Hash(index) => index.get(value),
-                                IndexMap::BTree(index) => index.get(value),
-                            })
-                            .and_then(|ids| ids.get(scanned))
-                            .copied()
-                    })
-                }),
-                _ => (scanned < self.graph.nodes.len_items()).then_some(scanned),
+            let candidate = if let Some(ids) = &candidates {
+                ids.get(scanned).copied()
+            } else {
+                (scanned < self.graph.nodes.len_items()).then_some(scanned)
             };
             if let Some(node) = candidate {
                 if self.lookup_matches(plan, pattern, node) {
-                    self.lookups
-                        .borrow_mut()
-                        .get_mut(&id)
-                        .unwrap()
-                        .ids
-                        .push(node);
+                    let mut lookups = self.lookups.borrow_mut();
+                    let lookup = lookups.get_mut(&id).unwrap();
+                    if lookup.visits < 2 {
+                        return Ok(Some(node));
+                    }
+                    lookup.ids.push(node);
                 }
             } else {
                 self.lookups.borrow_mut().get_mut(&id).unwrap().complete = true;
@@ -646,6 +1067,14 @@ impl Pipeline<'_> {
         input: &ResultSet,
         emit: &mut RowVisitor<'_>,
     ) -> VisitResult {
+        if input
+            .columns
+            .get(variable)
+            .and_then(|values| values.first())
+            .is_some_and(|value| matches!(value, GraphElement::Null))
+        {
+            return Ok(Continue(()));
+        }
         let id = plan as *const PlanNode as usize;
         let cached = self.property_tables.borrow().get(&id).cloned();
         let table = if let Some(table) = cached {
@@ -740,11 +1169,13 @@ impl Pipeline<'_> {
             self.txid,
             emit,
         ) {
-            self.stats
-                .borrow_mut()
-                .get_mut(&(plan as *const PlanNode as usize))
-                .unwrap()
-                .bound_target = true;
+            if self.profiling {
+                self.stats
+                    .borrow_mut()
+                    .get_mut(&(plan as *const PlanNode as usize))
+                    .unwrap()
+                    .bound_target = true;
+            }
             return flow;
         }
         self.visit_plan(source, input, &mut |row| {
@@ -753,7 +1184,7 @@ impl Pipeline<'_> {
                 .as_ref()
                 .and_then(|variable| row.get(0, variable))
             {
-                self.visit_hops(rel, target, *node, row, &mut Vec::new(), emit)
+                self.visit_hops(rel, target, *node, row, &mut Vec::new(), false, emit)
             } else {
                 Ok(Continue(()))
             }
@@ -767,18 +1198,38 @@ impl Pipeline<'_> {
         node: usize,
         input: &ResultSet,
         path: &mut Vec<usize>,
+        incoming: bool,
         emit: &mut RowVisitor<'_>,
     ) -> VisitResult {
         self.check_cancelled()?;
+        if path.is_empty()
+            && target
+                .variable
+                .iter()
+                .chain(rel.variable.iter())
+                .any(|variable| {
+                    input
+                        .columns
+                        .get(variable)
+                        .and_then(|values| values.first())
+                        .is_some_and(|value| matches!(value, GraphElement::Null))
+                })
+        {
+            return Ok(Continue(()));
+        }
         let variable_length = rel.length.is_some_and(|length| length != (1, Some(1)));
         let (min, max) = rel.length.unwrap_or((1, Some(1)));
-        let target_label = match self.graph.resolve_node_label(target) {
+        let target_label = match self.node_label(target) {
             Some(target) => target,
             None => return Ok(Continue(())),
         };
         if path.len() >= min {
             let relationship = if variable_length {
-                GraphElement::EdgeArray(path.clone())
+                GraphElement::EdgeArray(if incoming {
+                    path.iter().rev().copied().collect()
+                } else {
+                    path.clone()
+                })
             } else {
                 GraphElement::Edge(path[0])
             };
@@ -822,17 +1273,12 @@ impl Pipeline<'_> {
             return Ok(Continue(()));
         }
         // A zero-hop path can match without this relationship type existing.
-        let rel_label = match self.graph.resolve_rel_label(rel) {
+        let rel_label = match self.rel_label(rel) {
             Some(label) => label,
             None => return Ok(Continue(())),
         };
-        let mut edges = self
-            .graph
-            .nodes
-            .with_item(node, |node| node.edges.clone())
-            .unwrap_or_default();
-        edges.dedup();
-        for edge_id in edges {
+        let edges = self.graph.adjacency(node, incoming, rel_label);
+        for &edge_id in edges.iter() {
             self.check_cancelled()?;
             if path.contains(&edge_id) {
                 continue;
@@ -841,16 +1287,19 @@ impl Pipeline<'_> {
                 .graph
                 .edges
                 .with_item(edge_id, |edge| {
-                    (edge.start == node
-                        && edge.created_by <= self.txid
+                    ((if incoming {
+                        edge.end == node
+                    } else {
+                        edge.start == node
+                    }) && edge.created_by <= self.txid
                         && !edge.deleted_by.is_some_and(|deleted| deleted <= self.txid)
                         && self.graph.edge_matches(edge, rel, rel_label))
-                    .then_some(edge.end)
+                    .then_some(if incoming { edge.start } else { edge.end })
                 })
                 .flatten();
             if let Some(end) = end {
                 path.push(edge_id);
-                let flow = self.visit_hops(rel, target, end, input, path, emit)?;
+                let flow = self.visit_hops(rel, target, end, input, path, incoming, emit)?;
                 path.pop();
                 if flow.is_break() {
                     return Ok(flow);
@@ -863,11 +1312,15 @@ impl Pipeline<'_> {
     fn write_profile(&self, plan: &PlanNode, depth: usize, profile: &mut String) {
         match plan {
             PlanNode::NodePropertyHashJoin { source, .. }
+            | PlanNode::Filter { source, .. }
+            | PlanNode::ReverseExpand { source, .. }
             | PlanNode::PathExpand { source, .. }
             | PlanNode::ShortestPath { source, .. } => {
                 self.write_profile(source, depth + 1, profile)
             }
             PlanNode::HashJoin { left, right, .. }
+            | PlanNode::Apply { left, right }
+            | PlanNode::PropertyJoin { left, right, .. }
             | PlanNode::CrossProduct { left, right }
             | PlanNode::Union { left, right }
             | PlanNode::Intersect { left, right } => {
@@ -880,6 +1333,14 @@ impl Pipeline<'_> {
         if let Some(stats) = stats.get(&(plan as *const PlanNode as usize)) {
             let name = match plan {
                 PlanNode::FullNodeScan { .. } => "FullNodeScan".to_string(),
+                PlanNode::NodeIndexSeek { label, seek, .. } => format!(
+                    "NodeIndexLookup({}.{}, {:?})",
+                    label, seek.property, seek.equalities
+                ),
+                PlanNode::Filter { .. } => "Filter".to_string(),
+                PlanNode::Apply { .. } => "Apply".to_string(),
+                PlanNode::PropertyJoin { .. } => "PropertyHashJoin".to_string(),
+                PlanNode::ReverseExpand { .. } => "PathExpand".to_string(),
                 PlanNode::NodeLabelLookup { label, .. } => format!("NodeLabelLookup({})", label),
                 PlanNode::NodeIndexLookup {
                     label,

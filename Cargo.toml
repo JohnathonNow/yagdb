@@ -121,3 +121,7 @@ harness = false
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bench]]
+name = "query_workloads"
+harness = false

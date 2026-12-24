@@ -5,6 +5,30 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanNode {
+    NodeIndexSeek {
+        label: String,
+        pattern: NodePattern,
+        seek: IndexSeek,
+    },
+    Filter {
+        source: Box<PlanNode>,
+        condition: Box<PlannedCondition>,
+    },
+    Apply {
+        left: Box<PlanNode>,
+        right: Box<PlanNode>,
+    },
+    PropertyJoin {
+        left: Box<PlanNode>,
+        right: Box<PlanNode>,
+        keys: Vec<(Expression, Expression)>,
+    },
+    ReverseExpand {
+        source: Box<PlanNode>,
+        source_node_pattern: NodePattern,
+        rel_pattern: RelPattern,
+        target_node_pattern: NodePattern,
+    },
     FullNodeScan {
         pattern: NodePattern,
     },
@@ -53,6 +77,15 @@ pub enum PlanNode {
         left: Box<PlanNode>,
         right: Box<PlanNode>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexSeek {
+    pub property: String,
+    pub equalities: Vec<Expression>,
+    pub lower: Option<(Expression, bool)>,
+    pub upper: Option<(Expression, bool)>,
+    pub strict: bool,
 }
 
 pub struct QueryPlanner;

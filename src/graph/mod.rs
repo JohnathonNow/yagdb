@@ -1,8 +1,13 @@
+mod bound;
 pub mod element;
 mod expand;
+mod index;
 mod join;
+mod optimizer;
 mod pipeline;
+mod reduce;
 pub mod result_set;
+mod runtime;
 pub mod storage;
 pub mod types;
 
@@ -42,20 +47,19 @@ pub struct Metrics {
     pub queries_total: std::sync::atomic::AtomicU64,
     pub queries_failed_total: std::sync::atomic::AtomicU64,
     pub query_duration_micros_total: std::sync::atomic::AtomicU64,
+    pub plan_cache_hits: std::sync::atomic::AtomicU64,
+    pub plan_compilations: std::sync::atomic::AtomicU64,
 }
 
 fn default_metrics() -> std::sync::Arc<Metrics> {
     std::sync::Arc::new(Metrics::default())
 }
 
-use crate::planner::{ExecutionStep, PlanNode, QueryPlan, QueryPlanner};
+use crate::planner::{ExecutionStep, PlanNode, QueryPlan};
 use crate::{
     edge::Edge,
     node::Node,
-    parser::{
-        parse_query, CompareOp, Condition, Expression, NodePattern, Path, ProjectionItem,
-        RelPattern,
-    },
+    parser::{CompareOp, Expression, NodePattern, Path, ProjectionItem, RelPattern},
 };
 
 pub type CustomFunction =
@@ -72,6 +76,8 @@ pub struct CursorState {
 
 #[derive(Serialize, Deserialize)]
 pub struct Graph {
+    #[serde(skip)]
+    pub(crate) runtime: runtime::Runtime,
     pub nodes: ItemStorage<Node>,
     pub edges: ItemStorage<Edge>,
     pub labels: parking_lot::RwLock<HashMap<String, usize>>,
@@ -423,6 +429,10 @@ impl Graph {
             needs_snapshot = true; // No wal implies we probably don't have a snapshot, create it
         }
 
+        graph.invalidate_caches();
+        if needs_snapshot {
+            graph.rebuild_composites();
+        }
         if needs_snapshot {
             let encoded = bincode::serialize(&graph).unwrap();
             let tmp_path = format!("{}.tmp", snapshot_path);
@@ -595,7 +605,7 @@ impl Graph {
                     .unwrap(),
             ),
             cache: parking_lot::RwLock::new(HashMap::new()),
-            access_tracker: parking_lot::RwLock::new(Vec::new()),
+            access_tracker: parking_lot::RwLock::new(lru::LruCache::unbounded()),
             offsets: parking_lot::RwLock::new(Vec::new()),
             capacity: 10000,
         };
@@ -618,7 +628,7 @@ impl Graph {
                     .unwrap(),
             ),
             cache: parking_lot::RwLock::new(HashMap::new()),
-            access_tracker: parking_lot::RwLock::new(Vec::new()),
+            access_tracker: parking_lot::RwLock::new(lru::LruCache::unbounded()),
             offsets: parking_lot::RwLock::new(Vec::new()),
             capacity: 10000,
         };
@@ -633,6 +643,7 @@ impl Graph {
 
     pub fn new() -> Self {
         let g = Self {
+            runtime: runtime::Runtime::default(),
             nodes: ItemStorage::Memory(parking_lot::RwLock::new(Vec::new())),
             edges: ItemStorage::Memory(parking_lot::RwLock::new(Vec::new())),
             labels: parking_lot::RwLock::new(HashMap::new()),
@@ -647,6 +658,9 @@ impl Graph {
             cursors: parking_lot::RwLock::new(HashMap::new()),
             metrics: default_metrics(),
         };
+        g.runtime
+            .clock_ready
+            .store(true, std::sync::atomic::Ordering::Release);
         g.register_default_functions();
         g
     }
@@ -1231,6 +1245,7 @@ impl Graph {
     }
 
     pub fn clear(&self) {
+        self.invalidate_caches();
         self.nodes.clear_items();
         self.edges.clear_items();
         self.labels.write().clear();
@@ -1240,10 +1255,12 @@ impl Graph {
             let _ = file.set_len(0);
             let _ = file.rewind();
         }
+        self.invalidate_caches();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn log_wal(&self, entry: &WalEntry) {
+        self.note_mutation(entry);
         if let Some(file) = &mut *self.wal_file.lock() {
             let encoded = bincode::serialize(entry).unwrap();
             let len = encoded.len() as u32;
@@ -1254,7 +1271,9 @@ impl Graph {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn log_wal(&self, _entry: &WalEntry) {}
+    fn log_wal(&self, entry: &WalEntry) {
+        self.note_mutation(entry);
+    }
 
     pub fn get_or_add_label(&self, label: &str) -> usize {
         if let Some(&id) = self.labels.read().get(label) {
@@ -1269,6 +1288,8 @@ impl Graph {
         self.log_wal(&WalEntry::AddLabel {
             label: label.to_string(),
         });
+        drop(labels_write);
+        self.invalidate_plans();
         id
     }
 
@@ -1281,6 +1302,7 @@ impl Graph {
         let id = uuid::Uuid::new_v4().to_string();
         let node = Node::new(id.clone(), vec![label], vec![], properties.clone(), txid);
         let node_id = self.nodes.push_item(node);
+        self.note_node_added(label, node_id);
 
         // Update indices if any apply
         if let Some(label_indices) = self.indices.write().get_mut(&label) {
@@ -1306,6 +1328,14 @@ impl Graph {
             }
         }
 
+        let composite = self
+            .indices
+            .read()
+            .get(&label)
+            .is_some_and(|indices| indices.keys().any(|property| property.contains(',')));
+        if composite {
+            self.refresh_composite_node(node_id);
+        }
         self.log_wal(&WalEntry::AddNode {
             id,
             label,
@@ -1329,6 +1359,7 @@ impl Graph {
     }
 
     fn drop_index_internal(&self, label: usize, property: String) {
+        self.invalidate_plans();
         let mut indices_guard = self.indices.write();
         if let Some(label_indices) = indices_guard.get_mut(&label) {
             label_indices.remove(&property);
@@ -1336,46 +1367,29 @@ impl Graph {
                 indices_guard.remove(&label);
             }
         }
+        drop(indices_guard);
+        self.invalidate_plans();
     }
 
     fn create_index_internal(&self, label: usize, property: String, index_type: IndexType) {
-        let mut indices_guard = self.indices.write();
-        let label_indices = indices_guard.entry(label).or_insert_with(HashMap::new);
-        if !label_indices.contains_key(&property) {
-            let index_map = match index_type {
-                IndexType::Hash => IndexMap::Hash(HashMap::new()),
-                IndexType::BTree => IndexMap::BTree(std::collections::BTreeMap::new()),
-            };
-            label_indices.insert(property.clone(), index_map);
-        }
-        let property_index = label_indices.get_mut(&property).unwrap();
-
-        // Populate index with existing nodes
-
-        for node_id in 0..self.nodes.len_items() {
-            self.nodes.with_item(node_id, |node| {
-                if node.labels.contains(&label) {
-                    if let Some(value) = node.properties.get(&property) {
-                        match property_index {
-                            IndexMap::Hash(map) => {
-                                if let Some(vec) = map.get_mut(value) {
-                                    vec.push(node_id);
-                                } else {
-                                    map.insert(value.clone(), vec![node_id]);
-                                }
-                            }
-                            IndexMap::BTree(map) => {
-                                if let Some(vec) = map.get_mut(value) {
-                                    vec.push(node_id);
-                                } else {
-                                    map.insert(value.clone(), vec![node_id]);
-                                }
-                            }
-                        }
+        self.invalidate_plans();
+        let mut indices = self.indices.write();
+        let mut index = match index_type {
+            IndexType::Hash => IndexMap::Hash(HashMap::new()),
+            IndexType::BTree => IndexMap::BTree(std::collections::BTreeMap::new()),
+        };
+        for &id in self.label_members(label).iter() {
+            self.nodes.with_item(id, |node| {
+                if !node.deleted {
+                    if let Some(value) = index::property_key(&property, &node.properties) {
+                        index.insert_id(value, id);
                     }
                 }
             });
         }
+        indices.entry(label).or_default().insert(property, index);
+        drop(indices);
+        self.invalidate_plans();
     }
 
     pub fn add_edge(
@@ -1454,41 +1468,18 @@ impl Graph {
         query_str: &str,
         params: HashMap<String, GraphElement>,
     ) -> Result<String, String> {
+        self.ensure_transaction_clock();
         let txid = self
             .next_txid
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let query = {
-            let cache = self.ast_cache.read();
-            cache.get(query_str).cloned()
-        };
-
-        let query = match query {
-            Some(q) => q,
-            None => {
-                let (_, q) = parse_query(query_str).map_err(|e| format!("Parse error: {}", e))?;
-                let mut cache = self.ast_cache.write();
-                if cache.len() >= 1000 {
-                    cache.shift_remove_index(0);
-                }
-                cache.insert(query_str.to_string(), q.clone());
-                q
-            }
-        };
-
-        let mut output = String::new();
-        let mut profile_out = if query.profile {
-            Some(String::new())
-        } else {
-            None
-        };
-
-        let mut result_set = ResultSet::new();
-        result_set.push_row(&HashMap::new());
-
-        let plan = QueryPlanner::plan_query(query, &*self.labels.read(), &*self.indices.read());
+        let plan = self.cached_plan(query_str)?;
         if plan.explain || plan.profile {
             return Err("EXPLAIN/PROFILE not supported in cursor mode".to_string());
         }
+        let mut output = String::new();
+        let mut profile_out = None;
+        let mut result_set = ResultSet::new();
+        result_set.push_row(&HashMap::new());
 
         let res = self.execute_query_plan(
             &plan,
@@ -1667,45 +1658,15 @@ impl Graph {
             tokio::sync::mpsc::Sender<serde_json::Value>,
         >,
     ) -> Result<String, String> {
+        self.ensure_transaction_clock();
         let txid = self
             .next_txid
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let query = {
-            let cache = self.ast_cache.read();
-            cache.get(query_str).cloned()
-        };
-
-        let query = match query {
-            Some(q) => q,
-            None => {
-                let (_, q) = parse_query(query_str).map_err(|e| format!("Parse error: {}", e))?;
-                let mut cache = self.ast_cache.write();
-                if cache.len() >= 1000 {
-                    cache.shift_remove_index(0);
-                }
-                cache.insert(query_str.to_string(), q.clone());
-                q
-            }
-        };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        tracing::debug!(?query, "Parsed query");
-
+        let plan = self.cached_plan(query_str)?;
         let mut output = String::new();
-        let mut profile_out = if query.profile {
-            Some(String::new())
-        } else {
-            None
-        };
-
-        // A single environment initially, representing the "root" row.
+        let mut profile_out = plan.profile.then(String::new);
         let mut result_set = ResultSet::new();
         result_set.push_row(&HashMap::new());
-
-        let plan = QueryPlanner::plan_query(query, &*self.labels.read(), &*self.indices.read());
-        #[cfg(not(target_arch = "wasm32"))]
-        tracing::debug!(?plan, "Planned query");
-
         if plan.explain {
             return Ok(format!("{:#?}", plan.steps));
         }
@@ -3599,124 +3560,16 @@ impl Graph {
         let initial_rows = out.rows;
 
         match plan {
-            PlanNode::FullNodeScan { pattern } => {
-                let precomputed_label_id = self.resolve_node_label(pattern);
-                for i in 0..in_res.rows {
-                    let nodes = self.find_nodes(pattern, precomputed_label_id, in_res, i, txid);
-                    for node_id in nodes {
-                        if let Some(var) = &pattern.variable {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                [(var.as_str(), GraphElement::Node(node_id))],
-                            );
-                        } else {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                std::iter::empty::<(&str, GraphElement)>(),
-                            );
-                        }
-                        if limit.is_some_and(|l| out.rows >= l) {
-                            return;
-                        }
-                    }
-                }
-            }
-            PlanNode::NodeLabelLookup { label, pattern } => {
-                let mut matched_nodes = Vec::new();
-                if let Some(label_id) = self.labels.read().get(label).copied() {
-                    let pattern_label_id = self.resolve_node_label(pattern);
-                    if let Some(pattern_label_id) = pattern_label_id {
-                        for id in 0..self.nodes.len_items() {
-                            self.nodes
-                                .with_item(id, |node| {
-                                    if node.labels.contains(&label_id)
-                                        && self.node_matches(node, pattern, pattern_label_id, txid)
-                                    {
-                                        matched_nodes.push(id);
-                                    }
-                                })
-                                .unwrap();
-                        }
-                    }
-                }
-
-                for i in 0..in_res.rows {
-                    for &node_id in &matched_nodes {
-                        if let Some(var) = &pattern.variable {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                [(var.as_str(), GraphElement::Node(node_id))],
-                            );
-                        } else {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                std::iter::empty::<(&str, GraphElement)>(),
-                            );
-                        }
-                        if limit.is_some_and(|l| out.rows >= l) {
-                            return;
-                        }
-                    }
-                }
-            }
-            PlanNode::NodeIndexLookup {
-                label,
-                property,
-                value,
-                pattern,
-            } => {
-                let mut matched_nodes = Vec::new();
-                let mut candidate_ids = Vec::new();
-                if let Some(label_id) = self.labels.read().get(label) {
-                    if let Some(label_indices) = self.indices.read().get(label_id) {
-                        if let Some(prop_index) = label_indices.get(property) {
-                            let node_ids_opt = match prop_index {
-                                IndexMap::Hash(map) => map.get(value),
-                                IndexMap::BTree(map) => map.get(value),
-                            };
-                            if let Some(node_ids) = node_ids_opt {
-                                candidate_ids.extend(node_ids.iter().copied());
-                            }
-                        }
-                    }
-                }
-
-                if let Some(pattern_label_id) = self.resolve_node_label(pattern) {
-                    for id in candidate_ids {
-                        self.nodes
-                            .with_item(id, |node| {
-                                if self.node_matches(node, pattern, pattern_label_id, txid) {
-                                    matched_nodes.push(id);
-                                }
-                            })
-                            .unwrap();
-                    }
-                }
-
-                for i in 0..in_res.rows {
-                    for &node_id in &matched_nodes {
-                        if let Some(var) = &pattern.variable {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                [(var.as_str(), GraphElement::Node(node_id))],
-                            );
-                        } else {
-                            out.push_row_from(
-                                in_res,
-                                i,
-                                std::iter::empty::<(&str, GraphElement)>(),
-                            );
-                        }
-                        if limit.is_some_and(|l| out.rows >= l) {
-                            return;
-                        }
-                    }
-                }
+            PlanNode::FullNodeScan { .. }
+            | PlanNode::NodeLabelLookup { .. }
+            | PlanNode::NodeIndexLookup { .. }
+            | PlanNode::NodeIndexSeek { .. }
+            | PlanNode::Filter { .. }
+            | PlanNode::Apply { .. }
+            | PlanNode::PropertyJoin { .. }
+            | PlanNode::ReverseExpand { .. } => {
+                let _ = self.collect_plan(plan, in_res, out, profile, limit, txid, params);
+                return;
             }
             PlanNode::NodePropertyHashJoin {
                 source,
@@ -3781,40 +3634,41 @@ impl Graph {
 
                         while let Some((curr_node, dist, path_edges)) = queue.pop_front() {
                             if dist >= min_len {
-                                let matches_target =
-                                    if let Some(var) = &target_node_pattern.variable {
-                                        if let Some(GraphElement::Node(id)) = in_res.get(i, var) {
-                                            curr_node == *id
-                                        } else {
-                                            true
-                                        }
+                                let matches_target = if let Some(var) =
+                                    &target_node_pattern.variable
+                                {
+                                    if let Some(GraphElement::Node(id)) = source_res.get(i, var) {
+                                        curr_node == *id
                                     } else {
                                         true
-                                    } && {
-                                        if let Some(target_label_id) = precomputed_target_label {
-                                            self.nodes
-                                                .with_item(curr_node, |node| {
-                                                    self.node_matches(
-                                                        node,
-                                                        target_node_pattern,
-                                                        target_label_id,
-                                                        txid,
-                                                    )
-                                                })
-                                                .unwrap()
-                                        } else {
-                                            self.nodes
-                                                .with_item(curr_node, |node| {
-                                                    self.node_matches(
-                                                        node,
-                                                        target_node_pattern,
-                                                        None,
-                                                        txid,
-                                                    )
-                                                })
-                                                .unwrap()
-                                        }
-                                    };
+                                    }
+                                } else {
+                                    true
+                                } && {
+                                    if let Some(target_label_id) = precomputed_target_label {
+                                        self.nodes
+                                            .with_item(curr_node, |node| {
+                                                self.node_matches(
+                                                    node,
+                                                    target_node_pattern,
+                                                    target_label_id,
+                                                    txid,
+                                                )
+                                            })
+                                            .unwrap()
+                                    } else {
+                                        self.nodes
+                                            .with_item(curr_node, |node| {
+                                                self.node_matches(
+                                                    node,
+                                                    target_node_pattern,
+                                                    None,
+                                                    txid,
+                                                )
+                                            })
+                                            .unwrap()
+                                    }
+                                };
 
                                 if matches_target {
                                     shortest_path_found = Some((curr_node, path_edges.clone()));
@@ -4246,6 +4100,11 @@ impl Graph {
 
         if let Some(prof) = profile {
             let op_name = match plan {
+                PlanNode::NodeIndexSeek { .. }
+                | PlanNode::Filter { .. }
+                | PlanNode::Apply { .. }
+                | PlanNode::PropertyJoin { .. }
+                | PlanNode::ReverseExpand { .. } => unreachable!(),
                 PlanNode::FullNodeScan { .. } => "FullNodeScan".to_string(),
                 PlanNode::NodeLabelLookup { label, .. } => format!("NodeLabelLookup({})", label),
                 PlanNode::NodeIndexLookup {
@@ -5252,10 +5111,13 @@ impl Graph {
 
 impl Graph {
     pub fn rebuild_indices(&self) {
+        self.invalidate_caches();
         self.indices.write().clear();
+        self.invalidate_caches();
     }
 
     pub fn replace_from(&self, other: Graph) {
+        self.invalidate_caches();
         self.nodes.replace_from(other.nodes);
         self.edges.replace_from(other.edges);
         *self.labels.write() = other.labels.into_inner();
@@ -5270,6 +5132,7 @@ impl Graph {
         {
             *self.wal_file.lock() = other.wal_file.into_inner();
         }
+        self.invalidate_caches();
     }
 
     fn dummy_replace(&self) {}

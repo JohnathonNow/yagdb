@@ -55,7 +55,7 @@ impl std::hash::Hash for GraphElement {
             }
             GraphElement::Number(n) => {
                 state.write_u8(6);
-                n.to_bits().hash(state);
+                (if *n == 0.0 { 0.0 } else { *n }).to_bits().hash(state);
             }
             GraphElement::String(s) => {
                 state.write_u8(7);

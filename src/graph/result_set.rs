@@ -3,14 +3,14 @@ use std::collections::HashMap;
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct ResultSet {
-    pub columns: HashMap<String, Vec<GraphElement>>,
+    pub columns: indexmap::IndexMap<String, Vec<GraphElement>>,
     pub rows: usize,
 }
 
 impl ResultSet {
     pub fn new() -> Self {
         Self {
-            columns: HashMap::new(),
+            columns: indexmap::IndexMap::new(),
             rows: 0,
         }
     }
@@ -74,14 +74,13 @@ impl ResultSet {
         let current_rows = self.rows;
         for (k, v) in &other.columns {
             let val = &v[row_idx];
-            if !matches!(val, GraphElement::Null) {
-                if let Some(col) = self.columns.get_mut(k) {
-                    col.push(val.clone());
-                } else {
-                    let mut col = vec![GraphElement::Null; current_rows];
-                    col.push(val.clone());
-                    self.columns.insert(k.clone(), col);
-                }
+
+            if let Some(col) = self.columns.get_mut(k) {
+                col.push(val.clone());
+            } else {
+                let mut col = vec![GraphElement::Null; current_rows];
+                col.push(val.clone());
+                self.columns.insert(k.clone(), col);
             }
         }
         for (k, v) in bindings {
@@ -119,19 +118,18 @@ impl ResultSet {
         let current_rows = self.rows;
         for (k, v) in &left.columns {
             let val = &v[l_idx];
-            if !matches!(val, GraphElement::Null) {
-                if let Some(col) = self.columns.get_mut(k) {
-                    col.push(val.clone());
-                } else {
-                    let mut col = vec![GraphElement::Null; current_rows];
-                    col.push(val.clone());
-                    self.columns.insert(k.clone(), col);
-                }
+
+            if let Some(col) = self.columns.get_mut(k) {
+                col.push(val.clone());
+            } else {
+                let mut col = vec![GraphElement::Null; current_rows];
+                col.push(val.clone());
+                self.columns.insert(k.clone(), col);
             }
         }
         for (k, v) in &right.columns {
             let val = &v[r_idx];
-            if !matches!(val, GraphElement::Null) {
+            if !matches!(val, GraphElement::Null) || !self.columns.contains_key(k) {
                 if let Some(col) = self.columns.get_mut(k) {
                     if col.len() > current_rows {
                         col[current_rows] = val.clone();
