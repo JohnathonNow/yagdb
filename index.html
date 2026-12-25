@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>YAGDB WASM REPL</title>
-    <script type="text/javascript" src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <script type="text/javascript" src="./vendor/vis-network.min.js"></script>
     <style>
         :root {
             --bg-color: #121212;
@@ -91,6 +91,7 @@
         /* Main content styling */
         #main-content {
             flex-grow: 1;
+            min-width: 0;
             display: flex;
             flex-direction: column;
             padding: 2rem;
@@ -167,12 +168,14 @@
         .panels {
             display: flex;
             gap: 1.5rem;
-            flex-grow: 1;
+            flex: 1 1 0%;
             min-height: 400px;
         }
 
         .panel {
-            flex: 1;
+            flex: 1 1 0%;
+            min-width: 0;
+            min-height: 0;
             display: flex;
             flex-direction: column;
             background-color: var(--surface-color);
@@ -191,7 +194,8 @@
         }
 
         #output {
-            flex-grow: 1;
+            flex: 1 1 0%;
+            min-height: 0;
             padding: 1rem;
             white-space: pre-wrap;
             font-family: 'Consolas', 'Courier New', monospace;
@@ -201,8 +205,29 @@
         }
 
         #network {
-            flex-grow: 1;
+            flex: 1 1 0%;
+            position: relative;
+            width: 100%;
+            min-height: 350px;
             background: var(--surface-color);
+        }
+
+        #network .vis-network {
+            position: absolute !important;
+            inset: 0;
+            width: 100% !important;
+            height: 100% !important;
+        }
+
+        .network-message {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100%;
+            padding: 1rem;
+            color: var(--text-secondary);
+            text-align: center;
+            font-size: 0.9rem;
         }
 
         /* Scrollbar styling */
@@ -224,9 +249,11 @@
         @media (max-width: 1000px) {
             .panels {
                 flex-direction: column;
+                flex: none;
             }
             .panel {
-                min-height: 300px;
+                flex: none;
+                height: 360px;
             }
         }
     </style>
@@ -323,13 +350,18 @@
         let network = null;
         let nodesData = null;
         let edgesData = null;
+        let resizeObserver = null;
 
         function initNetwork() {
+            const container = document.getElementById('network');
+            container.innerHTML = '';
             nodesData = new vis.DataSet([]);
             edgesData = new vis.DataSet([]);
-            const container = document.getElementById('network');
             const data = { nodes: nodesData, edges: edgesData };
             const options = {
+                autoResize: true,
+                width: '100%',
+                height: '100%',
                 nodes: {
                     shape: 'dot',
                     size: 20,
@@ -350,105 +382,185 @@
                 }
             };
             network = new vis.Network(container, data, options);
+
+            if (typeof ResizeObserver !== 'undefined') {
+                if (resizeObserver) resizeObserver.disconnect();
+                resizeObserver = new ResizeObserver(() => {
+                    if (network) {
+                        network.setSize('100%', '100%');
+                        network.redraw();
+                    }
+                });
+                resizeObserver.observe(container);
+            }
         }
 
-        function updateGraphFromOutput(outputText) {
+        function isNodeObj(obj) {
+            return obj && typeof obj === 'object' && !Array.isArray(obj)
+                && Array.isArray(obj.labels)
+                && obj.properties !== undefined
+                && Array.isArray(obj.edges)
+                && obj.start === undefined
+                && obj.end === undefined;
+        }
+
+        function isEdgeObj(obj) {
+            return obj && typeof obj === 'object' && !Array.isArray(obj)
+                && obj.start !== undefined
+                && obj.end !== undefined;
+        }
+
+        function formatNodeDisplay(obj) {
+            const props = obj.properties && typeof obj.properties === 'object' ? obj.properties : {};
+            const propKeys = Object.keys(props);
+            const labelStr = Array.isArray(obj.labels) && obj.labels.length > 0
+                ? ':' + obj.labels.join(':')
+                : '';
+            const primary = props.name !== undefined
+                ? String(props.name)
+                : props.title !== undefined
+                    ? String(props.title)
+                    : (propKeys.length > 0 ? JSON.stringify(props) : '');
+            const displayLabel = [labelStr, primary].filter(Boolean).join('\n') || 'Node';
+            const title = (labelStr ? labelStr + '\n' : '') + JSON.stringify(props, null, 2);
+            return { label: displayLabel, title };
+        }
+
+        function updateGraphFromResults(parsedResults) {
+            if (!network || !nodesData || !edgesData) return;
+
             nodesData.clear();
             edgesData.clear();
 
-            if (!outputText) return;
+            if (!parsedResults || parsedResults.length === 0) return;
 
-            // The output text may contain multiple query outputs separated by newlines.
-            // We will look for JSON arrays in the output text.
-            const jsonBlocks = outputText.match(/\[\s*\{[\s\S]*?\}\s*\]/g);
-            if (!jsonBlocks) return;
+            const nodeMap = new Map();
+            const edgeMap = new Map();
+            const boundNodes = new WeakSet();
+            const standaloneNodeKeys = new Map();
+            let standaloneCount = 0;
 
-            let parsedData = [];
-            for (let block of jsonBlocks) {
-                try {
-                    parsedData = parsedData.concat(JSON.parse(block));
-                } catch (e) {
-                    // Skip invalid JSON blocks
+            function setNode(id, display) {
+                const existing = nodeMap.get(id);
+                if (!existing || existing._placeholder) {
+                    nodeMap.set(id, { id, label: display.label, title: display.title });
                 }
             }
 
-            let seen = new Set();
-            
-            // First pass: extract ALL nodes to ensure they exist before edges
-            function extractNodes(obj, seen) {
-                if (!obj || typeof obj !== 'object') return;
-                if (Array.isArray(obj)) {
-                    obj.forEach(x => extractNodes(x, seen));
-                    return;
+            function ensurePlaceholderNode(id) {
+                if (!nodeMap.has(id)) {
+                    nodeMap.set(id, { id, label: 'Node ' + id, title: 'Node ' + id, _placeholder: true });
                 }
+            }
+
+            // First pass: capture path bindings and edges (so endpoint nodes are known first)
+            function collectEdgesAndPaths(obj, seen) {
+                if (!obj || typeof obj !== 'object') return;
                 if (seen.has(obj)) return;
                 seen.add(obj);
 
-                if (obj.labels !== undefined && obj.properties !== undefined && obj.edges !== undefined) {
-                    // Try to guess ID if we can...
-                    // In YAGDB, nodes don't serialize their own ID. So we just add it to a list.
-                } else if (obj.start !== undefined && obj.end !== undefined) {
-                     // It's an edge. Ensure start/end nodes exist
-                     if (!nodesData.get(obj.start)) {
-                        nodesData.add({ id: obj.start, label: 'Node ' + obj.start });
-                    }
-                    if (!nodesData.get(obj.end)) {
-                        nodesData.add({ id: obj.end, label: 'Node ' + obj.end });
-                    }
-                }
-                Object.values(obj).forEach(x => extractNodes(x, seen));
-            }
-            
-            seen = new Set();
-            extractNodes(parsedData, seen);
-            
-            seen = new Set();
-            function extractEdges(obj, seen) {
-                if (!obj || typeof obj !== 'object') return;
                 if (Array.isArray(obj)) {
-                    obj.forEach(x => extractEdges(x, seen));
+                    for (let i = 0; i < obj.length; i++) {
+                        const item = obj[i];
+                        if (isEdgeObj(item)) {
+                            const prev = i > 0 ? obj[i - 1] : null;
+                            const next = i + 1 < obj.length ? obj[i + 1] : null;
+                            if (isNodeObj(prev) && isNodeObj(next)) {
+                                setNode(item.start, formatNodeDisplay(prev));
+                                setNode(item.end, formatNodeDisplay(next));
+                                boundNodes.add(prev);
+                                boundNodes.add(next);
+                            }
+                        }
+                        collectEdgesAndPaths(item, seen);
+                    }
                     return;
                 }
-                if (seen.has(obj)) return;
-                seen.add(obj);
-                
-                if (obj.start !== undefined && obj.end !== undefined) {
-                    const edgeId = obj.start + "-" + obj.end;
-                    if (!edgesData.get(edgeId)) {
-                        let labelText = obj.type || '';
-                        let props = obj.properties && Object.keys(obj.properties).length > 0 ? JSON.stringify(obj.properties) : '';
-                        edgesData.add({
-                            id: edgeId,
+
+                if (isEdgeObj(obj)) {
+                    ensurePlaceholderNode(obj.start);
+                    ensurePlaceholderNode(obj.end);
+                    const labelText = obj.type
+                        || (Array.isArray(obj.labels) && obj.labels.length > 0 ? ':' + obj.labels.join(':') : '');
+                    const props = obj.properties && Object.keys(obj.properties).length > 0
+                        ? JSON.stringify(obj.properties)
+                        : '';
+                    const edgeKey = `${obj.start}->${obj.end}:${labelText}:${props}`;
+                    if (!edgeMap.has(edgeKey)) {
+                        edgeMap.set(edgeKey, {
+                            id: edgeKey,
                             from: obj.start,
                             to: obj.end,
-                            label: labelText + (props ? '\n' + props : ''),
-                            title: JSON.stringify(obj)
+                            label: [labelText, props].filter(Boolean).join('\n'),
+                            title: JSON.stringify(obj, null, 2)
                         });
                     }
-                } else if (obj.labels !== undefined && obj.properties !== undefined && obj.edges !== undefined) {
-                    let propStr = JSON.stringify(obj.properties);
-                    let labelStr = obj.labels.join(':');
-                    let displayLabel = (labelStr ? ':' + labelStr + '\n' : '') + propStr;
-
-                    let found = false;
-                    nodesData.forEach(n => {
-                        if (n.title === displayLabel || n.label === displayLabel) found = true;
-                    });
-
-                    if (!found) {
-                        let randId = "node_" + Math.random().toString(36).substring(7);
-                        nodesData.add({
-                            id: randId,
-                            label: displayLabel,
-                            title: displayLabel
-                        });
-                    }
+                    return;
                 }
 
-                Object.values(obj).forEach(x => extractEdges(x, seen));
+                Object.values(obj).forEach(x => collectEdgesAndPaths(x, seen));
             }
-            
-            extractEdges(parsedData, seen);
+
+            // Second pass: add any remaining nodes (with explicit id or standalone)
+            function collectNodes(obj, seen) {
+                if (!obj || typeof obj !== 'object') return;
+                if (seen.has(obj)) return;
+                seen.add(obj);
+
+                if (Array.isArray(obj)) {
+                    obj.forEach(x => collectNodes(x, seen));
+                    return;
+                }
+
+                if (isNodeObj(obj)) {
+                    if (boundNodes.has(obj)) return;
+                    const display = formatNodeDisplay(obj);
+                    if (obj.id !== undefined) {
+                        setNode(obj.id, display);
+                    } else {
+                        const sig = JSON.stringify({
+                            labels: obj.labels,
+                            edges: obj.edges,
+                            properties: obj.properties
+                        });
+                        if (!standaloneNodeKeys.has(sig)) {
+                            const id = 'node_' + (standaloneCount++);
+                            standaloneNodeKeys.set(sig, id);
+                            nodeMap.set(id, { id, label: display.label, title: display.title });
+                        }
+                    }
+                    return;
+                }
+
+                if (isEdgeObj(obj)) return;
+
+                Object.values(obj).forEach(x => collectNodes(x, seen));
+            }
+
+            collectEdgesAndPaths(parsedResults, new Set());
+            collectNodes(parsedResults, new Set());
+
+            const nodesToAdd = Array.from(nodeMap.values()).map(({ _placeholder, ...node }) => node);
+            const edgesToAdd = Array.from(edgeMap.values());
+
+            if (nodesToAdd.length > 0) {
+                nodesData.add(nodesToAdd);
+            }
+            if (edgesToAdd.length > 0) {
+                edgesData.add(edgesToAdd);
+            }
+
+            if (nodesToAdd.length > 0) {
+                network.once('stabilizationIterationsDone', () => {
+                    if (network) network.fit({ animation: false });
+                });
+                requestAnimationFrame(() => {
+                    if (!network) return;
+                    network.setSize('100%', '100%');
+                    network.redraw();
+                    network.fit({ animation: false });
+                });
+            }
         }
 
         async function run() {
@@ -456,12 +568,16 @@
             console.log("WASM Initialized!");
 
             try {
-                initNetwork();
+                if (typeof window.vis !== 'undefined' && window.vis.Network && window.vis.DataSet) {
+                    initNetwork();
+                } else {
+                    const container = document.getElementById('network');
+                    container.innerHTML = '<div class="network-message">Unable to load vendored vis-network library.</div>';
+                }
             } catch (e) {
-                console.log(e);
+                console.error('Failed to initialize graph visualization:', e);
             }
 
-            
             const sidebarToggle = document.getElementById('sidebarToggle');
             const sidebar = document.getElementById('sidebar');
             sidebarToggle.addEventListener('click', () => {
@@ -479,23 +595,36 @@
                 if (queries.length === 0) return;
 
                 let fullResult = "";
+                const parsedResults = [];
                 for (let q of queries) {
                     try {
                         const result = execute_query(q);
                         fullResult += "Query: " + q + "\n" + (result || "(Empty Result)") + "\n\n";
+                        if (result) {
+                            try {
+                                const parsed = JSON.parse(result);
+                                if (Array.isArray(parsed)) {
+                                    parsedResults.push(...parsed);
+                                } else if (parsed && typeof parsed === 'object') {
+                                    parsedResults.push(parsed);
+                                }
+                            } catch (_) {
+                                // Non-JSON output (e.g. EXPLAIN or Error string)
+                            }
+                        }
                     } catch (e) {
                         fullResult += "Query: " + q + "\nError: " + e + "\n\n";
                     }
                 }
 
                 outputDiv.textContent = fullResult;
-                updateGraphFromOutput(fullResult);
+                updateGraphFromResults(parsedResults);
             });
 
             clearBtn.addEventListener('click', () => {
                 clear_graph();
-                nodesData.clear();
-                edgesData.clear();
+                if (nodesData) nodesData.clear();
+                if (edgesData) edgesData.clear();
                 outputDiv.textContent = "Graph cleared.";
             });
 
