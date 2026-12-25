@@ -29,10 +29,10 @@ jobs:
       - name: Prepare deployment directory
         run: |
           ls
-          mkdir dist
-          mkdir dist/pkg
+          mkdir -p dist/pkg dist/vendor
           cp index.html dist/
           cp -r pkg/* dist/pkg
+          cp -r vendor/* dist/vendor
 
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4

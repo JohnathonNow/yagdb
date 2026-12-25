@@ -71,6 +71,43 @@ impl Drop for GraphGuard {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(not(feature = "cluster"))]
+fn build_router(graph: SharedGraph) -> Router {
+    Router::new()
+        .route("/query", post(handle_query))
+        .route("/query/batch", post(handle_batch))
+        .route("/query_stream", post(handle_query_stream))
+        .route("/cursor", post(handle_cursor_create))
+        .route("/cursor/:id", axum::routing::get(handle_cursor_fetch))
+        .route("/cursor/:id", axum::routing::delete(handle_cursor_close))
+        .route("/backup", axum::routing::get(handle_backup))
+        .route("/metrics", axum::routing::get(handle_metrics))
+        .route(
+            "/console",
+            axum::routing::get_service(ServeFile::new("console.html")),
+        )
+        .route(
+            "/vendor/vis-network.min.js",
+            axum::routing::get_service(ServeFile::new("vendor/vis-network.min.js")),
+        )
+        .layer(TraceLayer::new_for_http())
+        .layer(CompressionLayer::new())
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(|err: BoxError| async move {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Decompression error: {}", err),
+                    )
+                }))
+                .layer(RequestDecompressionLayer::new()),
+        )
+        .with_state(graph)
+        .route("/auth", post(handle_auth))
+        .route("/refresh", post(handle_refresh))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(feature = "cluster"))]
 #[tokio::main]
 async fn main() {
     tracing_subscriber::registry()
@@ -89,37 +126,7 @@ async fn main() {
     }
     let graph = Arc::new(g);
 
-    let app = Router::new()
-        .route("/query", post(handle_query))
-        .route("/query/batch", post(handle_batch))
-        .route("/query_stream", post(handle_query_stream))
-        .route("/cursor", post(handle_cursor_create))
-        .route("/cursor/:id", axum::routing::get(handle_cursor_fetch))
-        .route("/cursor/:id", axum::routing::delete(handle_cursor_close))
-        .route("/backup", axum::routing::get(handle_backup))
-        .route("/metrics", axum::routing::get(handle_metrics))
-        .route(
-            "/console",
-            axum::routing::get_service(ServeFile::new("console.html")),
-        )
-        .layer(TraceLayer::new_for_http())
-        .layer(CompressionLayer::new())
-        .layer(
-            ServiceBuilder::new()
-                .layer(HandleErrorLayer::new(|err: BoxError| async move {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        format!("Decompression error: {}", err),
-                    )
-                }))
-                .layer(RequestDecompressionLayer::new()),
-        )
-        .with_state(graph);
-
-    #[cfg(not(feature = "cluster"))]
-    let app = app
-        .route("/auth", post(handle_auth))
-        .route("/refresh", post(handle_refresh));
+    let app = build_router(graph);
 
     tracing::info!("Starting server...");
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 3000));
@@ -548,6 +555,49 @@ fn main() {}
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "cluster"))]
+    #[tokio::test]
+    async fn serves_console_and_vendored_vis_network() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = build_router(Arc::new(Graph::new()));
+
+        let console_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/console")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(console_res.status(), StatusCode::OK);
+
+        let vis_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/vendor/vis-network.min.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vis_res.status(), StatusCode::OK);
+        let content_type = vis_res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.contains("javascript"),
+            "unexpected content-type: {}",
+            content_type
+        );
+    }
 
     #[cfg(not(feature = "cluster"))]
     #[tokio::test]
